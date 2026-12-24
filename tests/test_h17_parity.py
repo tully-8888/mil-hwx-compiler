@@ -7,7 +7,8 @@ Every decoded elementwise, unary and scalar-constant oracle of the target is
 compiled from its own MIL and parsed with the parser that recorded the oracle.
 Every task word, every nonzero program-descriptor word, the tensor
 descriptors and the constant-section hashes must equal the oracle. Shapes,
-constants and families off the decoded points must be refused by name.
+constants and families off the decoded points must be refused by name, and
+the MIL names must not change an object.
 H18 shares H17's task framing and descriptor layout, so one test serves both.
 Byte parity says nothing about execution on an H17 or H18 device.
 """
@@ -118,6 +119,27 @@ def check_refusals(root):
     return len(cases) + 1
 
 
+def check_names(root):
+    """The task words name fixed BAR slots, so the MIL names must not move the
+    surfaces: other names give the object of the decoded ones."""
+    kind = "tensor<fp16, [1, 64, 1, 1]>"
+    count = 0
+    for operation, decoded in (("add", "xzy"), ("mul", "xzy"), ("sigmoid", "xy")):
+        objects = set()
+        for names in (decoded, "abc", "cba"):
+            *inputs, output = names[:len(decoded)]
+            arguments = ", ".join(f"{key} = {value}" for key, value in zip("xy", inputs))
+            mil = mint_oracles.program(
+                ", ".join(f"{kind} {name}" for name in inputs),
+                [f'{kind} {output} = {operation}({arguments})[name = string("{output}")];'], output)
+            result, folder = compile_mil(mil, root, f"names-{operation}-{names}")
+            assert result.returncode == 0, f"{operation} {names}: {result.stderr}"
+            objects.add((folder / "program-0.hwx").read_bytes())
+            count += 1
+        assert len(objects) == 1, f"{operation}: the MIL names change the object"
+    return count
+
+
 def main():
     oracles = selected_oracles(PREFIX)
     assert len(oracles) == 165, \
@@ -128,8 +150,10 @@ def main():
         for oracle in oracles:
             check_oracle(oracle, root)
         refused = check_refusals(root)
+        renamed = check_names(root)
     print(f"{TARGET} oracle parity: PASS ({len(oracles)} cases over "
-          f"{', '.join(sorted(families))}; {refused} off-point inputs refused)")
+          f"{', '.join(sorted(families))}; {refused} off-point inputs refused; "
+          f"{renamed} renamed programs)")
 
 
 if __name__ == "__main__":

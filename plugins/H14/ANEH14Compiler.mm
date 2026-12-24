@@ -352,11 +352,11 @@ static HWXObjectBinding *objectBinding(const ane::h14::TensorLayout &layout,
         batchStrideBytes:batchStride storageByteLength:storageBytes];
 }
 
-/// `surfaceNames` holds the MIL names of the inputs then the output. Apple's
-/// h17 objects lay their surfaces out in ascending name order (six naming
-/// probes, receipts/2026-10-03-h17-target), which moves the descriptor's
-/// resource slots when a broadcast operand is smaller than the result, so
-/// H17 and H18 sort by name. H14 keeps input-then-output order.
+/// `surfaceNames` holds the names of the inputs then the output in the program
+/// that the task words were decoded from. Apple's h17 objects lay their
+/// surfaces out in ascending name order (six naming probes,
+/// receipts/2026-10-03-h17-target) and their task words name the resulting
+/// slots, so H17 and H18 sort by name. H14 keeps input-then-output order.
 static NSData *encodeHWX(const ane::h14::Program &program,
                          HWXObjectArchitecture architecture,
                          NSArray<NSString *> *surfaceNames, NSError **error) {
@@ -1242,16 +1242,12 @@ researchCompactTaskMinimumBytes:(NSString *)researchCompactTaskMinimumBytes
         NSData *payload = nil;
         try {
             if (hwx) {
-                NSMutableArray<NSString *> *names = [NSMutableArray array];
-                [names addObject:operation.operands[@"x"].value.name];
-                if (inputCount == 2)
-                    [names addObject:operation.operands[@"y"].value.name];
-                [names addObject:operation.results[0].name];
-                // The H17 matmul encoder fixes its BAR slots in Apple's
-                // order (output surface first, then the input), so the MIL
-                // names must not move them.
-                if (matvec)
-                    names = [@[@"x", @"product"] mutableCopy];
+                // The decoded programs name their inputs x and z and their
+                // output y, and the matmul encoder puts the output first. The
+                // task words fix these BAR slots, so the MIL names of the
+                // request must not move them.
+                NSArray<NSString *> *names = matvec ? @[@"x", @"product"]
+                    : inputCount == 2 ? @[@"x", @"z", @"y"] : @[@"x", @"y"];
                 payload = encodeHWX(program, target.architecture, names, error);
                 if (!payload) return NO;
             } else {

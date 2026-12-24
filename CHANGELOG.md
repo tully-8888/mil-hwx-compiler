@@ -20,6 +20,12 @@ One entry per day the compiler changes. Newest first. Releases are tagged on Git
   shapes at relative L2 2.86e-4 to 3.08e-4 and all 24 `k=512`/`1024` shapes
   at relative L2 3.58e-4 to 5.01e-4 against float64, bit-identical across
   runs), and fp16 add ran bit-exact.
+- H17 and H18: bind the surfaces of the decoded elementwise and unary
+  templates in the order their task words name. The object sorted them by the
+  MIL names of the request, so in a program whose output name sorts before an
+  input name the task read the output surface and addressed its result to an
+  input, which the driver maps read-only: on an M5 Pro, `add(x, y) -> y0`
+  returned zeros with a success code.
 - H16G: open the three-program fused-attention-chain qualification gate after
   task t-6549 passed H=6 and H=8 on J616s at relative L2 7.50e-4 and
   7.49e-4 with zero DART faults. The QK, softmax, and PV program bytes are
