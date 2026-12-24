@@ -4,6 +4,15 @@ One entry per day the compiler changes. Newest first. Releases are tagged on Git
 
 ## Unreleased
 
+- H17: the MIL program attribute `ANEBinaryPoint = int32(B)`, B from 4 to 31,
+  now sets the accumulator's binary point of convolutions with fp16 weights,
+  also in linked chains and with a fused `relu` or `clip`. The compiler used to
+  parse it and drop it, so every program ran at the default 16. The value goes
+  into bits 8:13 of NE register `0x4904` in every task; without the attribute
+  the bytes do not change. A value out of range, int8, int4 and palette
+  weights, and any other operation or target are refused by name. On an M5 Pro
+  one rule gives 802,816 of 802,816 outputs of a 1x1 convolution bit for bit,
+  at the default and at B = 12, 20 and 24 (docs/ane/numerics.md).
 - H17: emit constant-weight `matmul` with `transpose_y = true` for rows 1, 2,
   8 and 64 with reduction and columns each 256, 512 or 1024. A rule-based
   encoder builds both tasks from the shape: an L2 staging task for x and a

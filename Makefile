@@ -428,6 +428,7 @@ test-h16g-attention-reference:
 	python3 tests/test_h16g_attention_stage_check.py
 test-h17: test-h17-conv-parity $(BUILD)/mil-hwxc
 	python3 tests/test_h16_h17_conv_cli.py $(BUILD)/mil-hwxc H17
+	python3 tests/test_h17_conv_binary_point_cli.py $(BUILD)/mil-hwxc
 test-h16g-conv-parity: $(BUILD)/h16_conv_dump
 	python3 tests/test_h16_h17_conv_parity.py $< H16G
 test-h17-conv-parity: $(BUILD)/h16_conv_dump

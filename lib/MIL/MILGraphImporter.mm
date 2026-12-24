@@ -1,5 +1,20 @@
 #import "MILGraphImporter.h"
 
+static NSString *const kBinaryPoint = @"ANEBinaryPoint";
+
+/// The value of a token of decimal digits, or -1 when it has any other character
+/// or does not fit the field. Stopping above 31 also rules out overflow.
+static NSInteger binaryPointFromDigits(NSString *digits) {
+    NSInteger value = 0;
+    for (NSUInteger i = 0; i < digits.length; ++i) {
+        const unichar digit = [digits characterAtIndex:i];
+        if (digit < '0' || digit > '9') return -1;
+        value = value * 10 + (digit - '0');
+        if (value > 31) return -1;
+    }
+    return value < 4 ? -1 : value;
+}
+
 @implementation MILGraphImporter
 
 + (ANEElementType)elementTypeForName:(NSString *)name {
@@ -211,8 +226,64 @@
         returnValues:returns];
 }
 
+/// Accepts only a plain decimal `int32(B)`: a value read wrongly would change
+/// results without any error.
++ (BOOL)readBinaryPoint:(NSNumber *__autoreleasing *)binaryPoint
+            fromProgram:(MILProgramSyntax *)program
+            diagnostics:(ANEDiagnosticEngine *)diagnostics {
+    *binaryPoint = nil;
+    for (MILArgumentSyntax *attribute in program.attributes) {
+        MILExpressionSyntax *call = attribute.value;
+        // `[ANEBinaryPoint(int32(24))]` and `[ANEBinaryPoint]` have no name.
+        NSString *name = attribute.name ?: call.calleeName ?:
+            call.calleeType.name ?: call.atom;
+        if (![name isEqualToString:kBinaryPoint]) continue;
+        MILArgumentSyntax *argument = call.arguments.firstObject;
+        const NSInteger value = binaryPointFromDigits(argument.value.atom);
+        if (!attribute.name || *binaryPoint ||
+            ![call.calleeName isEqualToString:@"int32"] ||
+            call.arguments.count != 1 || argument.name ||
+            argument.value.kind != MILExpressionKindInteger || value < 0) {
+            [diagnostics emitSeverity:ANEDiagnosticSeverityError
+                                code:@"mil.import.invalid-binary-point"
+                             message:@"ANEBinaryPoint must be set once, as int32(B) with a decimal integer B from 4 to 31"
+                               range:call.range];
+            return NO;
+        }
+        *binaryPoint = @(value);
+    }
+    for (MILFunctionSyntax *function in program.functions)
+        for (MILOperationSyntax *operation in function.operations)
+            for (MILArgumentSyntax *argument in
+                    [operation.arguments arrayByAddingObjectsFromArray:operation.attributes])
+                if ([argument.name isEqualToString:kBinaryPoint]) {
+                    [diagnostics emitSeverity:ANEDiagnosticSeverityError
+                                        code:@"mil.import.invalid-binary-point"
+                                     message:@"ANEBinaryPoint is a program attribute and cannot be set on one operation"
+                                       range:operation.range];
+                    return NO;
+                }
+    return YES;
+}
+
 + (ANEGraphModule *)importProgram:(MILProgramSyntax *)program
                        diagnostics:(ANEDiagnosticEngine *)diagnostics {
+    NSNumber *binaryPoint = nil;
+    ANEGraphModule *module = [self importProgram:program
+        binaryPoint:&binaryPoint diagnostics:diagnostics];
+    if (!module || !binaryPoint) return module;
+    [diagnostics emitSeverity:ANEDiagnosticSeverityError
+                        code:@"mil.import.unsupported-binary-point"
+                     message:@"this backend cannot encode ANEBinaryPoint; only H17 convolutions with fp16 weights can"
+                       range:program.range];
+    return nil;
+}
+
++ (ANEGraphModule *)importProgram:(MILProgramSyntax *)program
+                       binaryPoint:(NSNumber **)binaryPoint
+                       diagnostics:(ANEDiagnosticEngine *)diagnostics {
+    if (![self readBinaryPoint:binaryPoint fromProgram:program
+                   diagnostics:diagnostics]) return nil;
     NSMutableArray<ANEGraphFunction *> *functions = [NSMutableArray array];
     for (MILFunctionSyntax *function in program.functions) {
         ANEGraphFunction *imported = [self importFunction:function

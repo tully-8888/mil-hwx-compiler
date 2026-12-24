@@ -100,6 +100,9 @@ const Schedule *schedule(ConvShape s) {
     return s.bias ? plain : nullptr;
 }
 U32 align64(U32 n) { return (n + 63) & ~U32(63); }
+// NE 0x4904 bits 8:13 place the accumulator's binary point, as a signed offset
+// from 20. The default word 0x103c00 holds -4 there: binary point 16.
+constexpr U32 macBinaryPoint(U32 binaryPoint) { return ((binaryPoint-20)&0x3fu)<<8; }
 constexpr U32 taskBar(U32 slot) { return 0x20000000u | (slot<<23); }
 void word(std::vector<std::uint8_t> &out, U32 value) {
     for (unsigned b = 0; b < 4; ++b) out.push_back(value >> (8*b));
@@ -307,7 +310,8 @@ Task task(Generation gen, Layer layer, bool sparse, unsigned stage, unsigned cou
         r[0x4910]=q.tensorScale | U32(q.scaleExponent)<<16;
     } else {
         if (h17 || sparseKernel) r[0x4900]=(h17 ? 0x10000082 : 0x82) | (sparseKernel ? 0x100 : 0);
-        r[0x4904]=0x103c00 | (layer.relu ? 0x10000 : 0) | (s.bias ? 0x10 : 0);
+        r[0x4904]=0x100000 | macBinaryPoint(layer.binaryPoint) |
+                  (layer.relu ? 0x10000 : 0) | (s.bias ? 0x10 : 0);
         r[0x4910]=0x3c00;
     }
     // Fused activation table (vane neOp lut bit 17; neScale keeps the 1.0
@@ -2227,9 +2231,13 @@ h13::Program standaloneConv(Generation gen, const Layer &layer,
 }
 }
 h13::Program encodeConv(Generation gen, ConvShape s, const std::uint8_t *weights, std::size_t size,
-                        const std::uint8_t *bias, std::size_t biasBytes, Layer *layerOut) {
+                        const std::uint8_t *bias, std::size_t biasBytes, Layer *layerOut,
+                        std::optional<std::uint32_t> binaryPoint) {
     if (auto why=executableRefusal(s); !why.empty()) throw std::invalid_argument(why);
+    if (binaryPoint && (gen!=Generation::H17 || *binaryPoint<4 || *binaryPoint>31))
+        throw std::invalid_argument("the accumulator binary point is encoded for H17 only, from 4 to 31");
     Layer layer{s,false};
+    layer.binaryPoint=binaryPoint.value_or(layer.binaryPoint);
     std::vector<std::uint8_t> constants;
     if (s.stride==2) {
         const std::size_t want=std::size_t(s.output.channels)*s.input.channels/s.groups*9*2;

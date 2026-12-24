@@ -80,7 +80,10 @@ measured row takes the plain row's schedule; the measured bias rows show the
 same Common value except 512->1024 @7.
 
 Only square batch-one SAME, unit dilation, dense or depthwise groups are
-covered. Bias sets NE `0x4904` bit `0x10` and adds one bias row per lane. ReLU sets NE MAC bit 16. Dense stride-1 chunks are
+covered. Bias sets NE `0x4904` bit `0x10` and adds one bias row per lane. ReLU sets NE MAC bit 16.
+Bits 8:13 hold the accumulator's binary point minus 20, signed. fp16 kernels have
+16 there by default, and on H17 `ANEBinaryPoint` sets another value from 4 to 31
+([numerics](numerics.md#fp16)). Dense stride-1 chunks are
 `align64(2*Cin*k*k*Cout/16)`; depthwise substitutes one for Cin. Sixteen local
 chunk offsets follow the cumulative sizes. Reset-default size 64 is omitted.
 

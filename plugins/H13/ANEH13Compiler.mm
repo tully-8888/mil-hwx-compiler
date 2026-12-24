@@ -21,6 +21,8 @@ static thread_local std::vector<ane::h16::Layer> gConvLayers;
 // H17 --schedule linked: result name of the final 1x1 classifier conv after a
 // pooled head; that conv lowers to the sliced classifier.
 static thread_local std::string gH17ClassifierHead;
+// H17: the program's accumulator binary point, or nothing for the default.
+static thread_local std::optional<std::uint32_t> gConvBinaryPoint;
 static ane::h16::Generation convGeneration() {
     return gConvGeneration == 17 ? ane::h16::Generation::H17
                                 : ane::h16::Generation::H16G;
@@ -2748,7 +2750,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
             ane::h16::Layer layer;
             program = ane::h16::encodeConv(convGeneration(), convolution.shape,
                                           weightBytes, weights.length, biasBytes,
-                                          biasData.length, &layer);
+                                          biasData.length, &layer, gConvBinaryPoint);
             gConvLayers.push_back(layer);
             *inputsOut = @[x];
             *constantInputOut = nil;
@@ -3551,8 +3553,9 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         return reject(diagnostics, @"formula conv target must be H16G or H17");
     struct Scope {
         int previous;
-        explicit Scope(int generation) : previous(gConvGeneration) { gConvGeneration=generation; gConvLayers.clear(); gH17ClassifierHead.clear(); }
-        ~Scope() { gConvGeneration=previous; gConvLayers.clear(); gH17ClassifierHead.clear(); }
+        explicit Scope(int generation) : previous(gConvGeneration) { gConvGeneration=generation; clear(); }
+        ~Scope() { gConvGeneration=previous; clear(); }
+        static void clear() { gConvLayers.clear(); gH17ClassifierHead.clear(); gConvBinaryPoint.reset(); }
     } scope([target isEqualToString:@"H17"] ? 17 : 16);
     if (![format isEqualToString:@"hwx"])
         return reject(diagnostics, @"H16G/H17 formula conv packages require HWX", nil, convDiagnostic());
@@ -3653,14 +3656,30 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
     MILParser *parser = [[MILParser alloc] initWithTokens:tokens
         diagnostics:diagnostics];
     MILProgramSyntax *syntax = parser.parseProgram;
-    ANEGraphModule *module = syntax
-        ? [MILGraphImporter importProgram:syntax diagnostics:diagnostics] : nil;
+    ANEGraphModule *module = nil;
+    if (syntax && gConvGeneration == 17) {
+        NSNumber *binaryPoint = nil;
+        module = [MILGraphImporter importProgram:syntax binaryPoint:&binaryPoint
+            diagnostics:diagnostics];
+        if (binaryPoint) gConvBinaryPoint = binaryPoint.unsignedIntValue;
+    } else if (syntax) {
+        module = [MILGraphImporter importProgram:syntax diagnostics:diagnostics];
+    }
     if (!module || diagnostics.errorCount ||
         ![ANEGraphVerifier verifyModule:module diagnostics:diagnostics])
         return NO;
     if (module.functions.count != 1)
         return reject(diagnostics, @"H13 requires exactly one function");
     ANEGraphFunction *function = module.functions[0];
+    // The attribute covers the whole program. Compressed weights (constexpr
+    // ops) and PE tasks have no binary point to set; relu and clip compile
+    // only as the activation of a convolution.
+    if (gConvBinaryPoint)
+        for (ANEGraphOperation *candidate in function.operations)
+            if (![@[@"const", @"conv", @"relu", @"clip"] containsObject:candidate.operationName])
+                return reject(diagnostics, [NSString stringWithFormat:
+                    @"H17 cannot encode ANEBinaryPoint for '%@'; only convolutions with fp16 weights can",
+                    candidate.operationName], candidate, @"h17.unsupported-binary-point");
     for (ANEGraphOperation *candidate in function.operations) {
         if ([candidate.operationName isEqualToString:@"split"]) {
             H13SplitAliasPlan plan{};

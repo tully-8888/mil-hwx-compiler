@@ -15,6 +15,15 @@ The source-native paths documented in this repository use FP16 tensor surfaces f
 
 IEEE binary16 has a narrow dynamic range and less precision than FP32. Overflow, underflow, rounding, and cancellation can therefore change results even when the compiled operation is structurally correct. **Evidence: high.** The format behavior follows [IEEE 754](https://standards.ieee.org/ieee/754/6210/); an applied ANE source records the practical finite range near ±65,504 and recommends preflight checks in the pinned [ANEMLL README](https://github.com/Anemll/Anemll/blob/ff3b97783a64e5e59bb9da8a21f79290a1611142/README.md).
 
+The multiply-accumulate adds in fixed point, and a program can choose the binary point. On H17, `ANEBinaryPoint = int32(B)`, B from 4 to 31, makes convolutions with fp16 weights add their products as multiples of 2^-B; without the attribute B is 16. On one M5 Pro these four steps give 802,816 of 802,816 outputs of a 1x1 convolution bit for bit, at the default and at B = 12, 20 and 24:
+
+1. A product counts as zero when the exponents of its two factors sum to less than -B. A subnormal factor has exponent -14.
+2. Any other product is rounded to a multiple of 2^-B, ties away from zero, and added in index order.
+3. A product of 2^(31-B) or more in size, or with exponents that sum to more than 31-B, is infinite, and so is a partial sum outside [-2^(31-B), 2^(31-B)). An infinity stays. If an infinite product of the other sign follows, the output is a plain 0, so a wrong result can look valid.
+4. The sum is rounded to fp16, ties away from zero. A result that rounds to zero is +0.
+
+A larger B keeps smaller products and lowers the limit on partial sums: 2^15 at B = 16, 2^11 at B = 20, 2^7 at B = 24. int8, int4 and palette kernels use other steps, so the attribute is refused for them. **Evidence: high for plain H17 1x1 convolutions at these four values on one M5 Pro; open question for other chips.**
+
 Training adds a gradient-range problem. Loss scaling can keep small FP16 gradients representable, but scaling does not make every operator or update numerically stable. **Evidence: high for the numerical mechanism; medium for the private-ANE implementation.** The pinned [maderix/ANE repository](https://github.com/maderix/ANE/tree/d91c9845c0784dec7753048954fc6d0e8411fe29) documents its FP16 training constraints and scaling approach.
 
 ## Transcendentals come from fp16 lookup tables

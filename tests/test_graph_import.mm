@@ -207,6 +207,34 @@ static void testSemanticFailures(void) {
             @"source": @"program(1) { func main<CoreML9>(fp16 x) { "
                         "fp16 y = relu(x = x); } -> (y); }"
         },
+        @{
+            @"label": @"binary point without an encoding",
+            @"code": @"mil.import.unsupported-binary-point",
+            @"source": @"program(1.3) [ANEBinaryPoint = int32(20)] { "
+                        "func main<ios18>(fp16 x) { "
+                        "fp16 y = relu(x = x); } -> (y); }"
+        },
+        @{
+            @"label": @"binary point with leading zeros",
+            @"code": @"mil.import.unsupported-binary-point",
+            @"source": @"program(1.3) [ANEBinaryPoint = int32(004)] { "
+                        "func main<ios18>(fp16 x) { "
+                        "fp16 y = relu(x = x); } -> (y); }"
+        },
+        @{
+            @"label": @"binary point without a name",
+            @"code": @"mil.import.invalid-binary-point",
+            @"source": @"program(1.3) [ANEBinaryPoint(int32(24))] { "
+                        "func main<ios18>(fp16 x) { "
+                        "fp16 y = relu(x = x); } -> (y); }"
+        },
+        @{
+            @"label": @"binary point out of range",
+            @"code": @"mil.import.invalid-binary-point",
+            @"source": @"program(1.3) [ANEBinaryPoint = int32(32)] { "
+                        "func main<ios18>(fp16 x) { "
+                        "fp16 y = relu(x = x); } -> (y); }"
+        },
     ];
     for (NSDictionary<NSString *, NSString *> *testCase in cases) {
         ANEDiagnosticEngine *diagnostics = nil;

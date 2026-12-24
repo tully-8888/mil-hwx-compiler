@@ -913,8 +913,10 @@ researchCompactTaskMinimumBytes:(NSString *)researchCompactTaskMinimumBytes
         diagnostics:diagnostics];
     if (diagnostics.errorCount) return NO;
     MILProgramSyntax *syntax = parser.parseProgram;
+    NSNumber *binaryPoint = nil;
     ANEGraphModule *module = syntax
-        ? [MILGraphImporter importProgram:syntax diagnostics:diagnostics] : nil;
+        ? [MILGraphImporter importProgram:syntax binaryPoint:&binaryPoint
+            diagnostics:diagnostics] : nil;
     if (!module || diagnostics.errorCount ||
         ![ANEGraphVerifier verifyModule:module diagnostics:diagnostics])
         return NO;
@@ -928,6 +930,15 @@ researchCompactTaskMinimumBytes:(NSString *)researchCompactTaskMinimumBytes
                 return [ANEH13Compiler compileConvMILData:milData modelRoot:modelRoot
                     target:targetName format:format outputDirectory:directory
                     schedule:schedule diagnostics:diagnostics error:error];
+    // The attribute covers the whole program, and nothing past this point has
+    // a known binary-point field.
+    if (binaryPoint)
+        for (ANEGraphOperation *operation in function.operations)
+            if (![operation.operationName isEqualToString:@"const"])
+                return reject(diagnostics, [NSString stringWithFormat:
+                    @"%@ cannot encode ANEBinaryPoint for '%@'; only H17 convolutions with fp16 weights can",
+                    target.name, operation.operationName], operation,
+                    code(target, @"unsupported-binary-point"));
     // An H17 two-source op outside the decoded templates takes the formula
     // PE task of the convolution backend (per-op, one result).
     if (target.generation == ane::h14::Generation::H17 &&

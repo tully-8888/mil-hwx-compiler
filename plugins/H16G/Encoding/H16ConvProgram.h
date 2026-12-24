@@ -3,6 +3,7 @@
 #include "../../H13/H13Program.h"
 #include <array>
 #include <map>
+#include <optional>
 
 // Formula-built convolution descriptors, shared by the H16G and H17 targets.
 // No decoded oracle or generated template is loaded by this implementation.
@@ -47,6 +48,9 @@ struct Layer {
     // Fused activation table (H17 clip / ReLU6): 128 bytes in front of every
     // kernel chunk, enabled by 0x4904 bit 17 in place of the ReLU bit.
     bool lut = false;
+    // H17 fp16 weights: the accumulator adds products as multiples of
+    // 2^-binaryPoint, 4...31 (0x4904 bits 8:13). 16 is the default.
+    std::uint32_t binaryPoint = 16;
     // H17 linked chains only: the last layer is a two-source PE op of the
     // chain result and the program input (a residual skip) instead of a conv.
     struct PeTail {
@@ -323,10 +327,12 @@ Description describeMobileNetL2(Generation generation,
 Description describeMobileNetL2(Generation generation,
                                 const std::vector<Layer> &layers,
                                 MobileNetL2Variant variant);
+/// `binaryPoint`, H17 only and 4...31, sets Layer::binaryPoint.
 h13::Program encodeConv(Generation generation, ConvShape shape,
                         const std::uint8_t *weights, std::size_t weightBytes,
                         const std::uint8_t *bias = nullptr, std::size_t biasBytes = 0,
-                        Layer *layerOut = nullptr);
+                        Layer *layerOut = nullptr,
+                        std::optional<std::uint32_t> binaryPoint = std::nullopt);
 /// Quantized or palettized conv weights in MIL `[Cout, Cin, kh, kw]` order,
 /// one code per byte (signed codes in two's complement). Integer formats
 /// dequantize as (code - zeroPoint) * scale; palettes as palette[code].

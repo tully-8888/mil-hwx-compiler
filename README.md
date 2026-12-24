@@ -131,6 +131,11 @@ The pair then becomes one program with no intermediate buffer.
 For the fixtures, that is their `tests/models` directory.
 The output directory must be absent or empty.
 
+The MIL program attribute `ANEBinaryPoint = int32(B)`, B from 4 to 31, sets the accumulator's binary point.
+Products are then added as multiples of 2^-B; without the attribute the step is 2^-16.
+Only H17 convolutions with fp16 weights encode it, alone or with a `relu` or `clip` behind them.
+A program that sets it with any other operation or target is refused ([numerics](docs/ane/numerics.md#fp16)).
+
 Each run writes `manifest.json` plus one `program-N.anec` or `program-N.hwx` per program.
 The manifest lists each tensor's shape, byte count, and role.
 Roles are input, output, intermediate, or constant.
