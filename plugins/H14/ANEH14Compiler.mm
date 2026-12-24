@@ -862,6 +862,28 @@ static BOOL matvecPlan(ANEGraphOperation *operation, NSURL *modelRoot,
     return YES;
 }
 
+/// The operations of H17 step programs (ANEH13Compiler).
+static BOOL stepOperation(ANEGraphOperation *operation) {
+    return [@[@"add", @"sub", @"mul", @"maximum", @"minimum", @"rms_norm", @"silu", @"gelu",
+              @"matmul"] containsObject:operation.operationName];
+}
+
+/// True when a decoded H17 template covers a standalone operation.
+static BOOL templated(ANEGraphOperation *operation) {
+    if (![operation.operationName isEqualToString:@"matmul"]) {
+        H14ParityPlan plan{};
+        return parityPlan(operation, ane::h14::Generation::H17, &plan);
+    }
+    ANEGraphValue *x = operation.operands[@"x"].value, *y = operation.operands[@"y"].value;
+    NSUInteger rows = 0, reduction = 0, columns = 0;
+    return y && constantValue(y) && x.type.shape.count == 2 &&
+        boolean(operation.arguments[@"transpose_y"], YES) &&
+        matvecGeometry(x, operation.results[0], &rows, &reduction, &columns) &&
+        ane::h14::supportsMatvecParity({static_cast<std::uint32_t>(rows),
+            static_cast<std::uint32_t>(reduction), static_cast<std::uint32_t>(columns)},
+            ane::h14::Generation::H17);
+}
+
 #include "H14ConvCompiler.inc"
 
 @implementation ANEH14Compiler
@@ -924,26 +946,21 @@ researchCompactTaskMinimumBytes:(NSString *)researchCompactTaskMinimumBytes
                 return [ANEH13Compiler compileConvMILData:milData modelRoot:modelRoot
                     target:targetName format:format outputDirectory:directory
                     schedule:schedule diagnostics:diagnostics error:error];
-    // An H17 two-source op, rms_norm, silu or gelu outside the decoded
-    // templates takes the formula tasks of the convolution backend (per-op,
-    // one result).
+    // H17 transformer steps outside the decoded templates take the formula
+    // tasks of the convolution backend: one operation, or with the linked
+    // schedule a graph of them in one program.
+    const BOOL perOp = [schedule isEqualToString:@"per-op"];
     if (target.generation == ane::h14::Generation::H17 &&
-        [schedule isEqualToString:@"per-op"] && function.returnValues.count == 1) {
+        (perOp || [schedule isEqualToString:@"linked"]) && function.returnValues.count == 1) {
         NSMutableArray<ANEGraphOperation *> *operations = [NSMutableArray array];
         for (ANEGraphOperation *operation in function.operations)
             if (![operation.operationName isEqualToString:@"const"])
                 [operations addObject:operation];
-        ANEGraphOperation *only = operations.count == 1 ? operations[0] : nil;
-        ANEGraphValue *x = only.operands[@"x"].value, *y = only.operands[@"y"].value;
-        ane::h14::ElementwiseShape shape{}, shapeY{};
-        H14ParityPlan templated{};
-        const BOOL binary = [@[@"add", @"sub", @"mul", @"maximum", @"minimum"]
-                                containsObject:only.operationName] && x && y &&
-            !constantValue(x) && !constantValue(y) &&
-            elementwiseShape(x, &shape) && elementwiseShape(y, &shapeY);
-        if (only && function.returnValues[0] == only.results[0] &&
-            (binary || [@[@"rms_norm", @"silu", @"gelu"] containsObject:only.operationName]) &&
-            !parityPlan(only, target.generation, &templated))
+        ANEGraphOperation *only = perOp && operations.count == 1 ? operations[0] : nil;
+        BOOL steps = only ? !templated(only) : !perOp && operations.count;
+        for (ANEGraphOperation *operation in operations)
+            steps = steps && stepOperation(operation);
+        if (steps)
             return [ANEH13Compiler compileConvMILData:milData modelRoot:modelRoot
                 target:targetName format:format outputDirectory:directory
                 schedule:schedule diagnostics:diagnostics error:error];

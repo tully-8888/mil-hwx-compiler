@@ -406,31 +406,35 @@ h13::Program encodeClassifier(Generation generation, ConvShape shape,
                               const std::uint8_t *bias, std::size_t biasBytes,
                               Layer *layer = nullptr);
 
-/// Empty when encodeRmsNorm covers x * gamma / sqrt(mean(x^2) + epsilon) over
-/// W: H17, a positive fp16 epsilon, no gamma or W fp16 values, one row of
-/// every channel within the L2 and the sizes the Linux driver loads.
-std::string rmsNormRefusal(Generation generation, h13::ElementwiseShape shape,
-                           std::uint16_t epsilon, std::size_t gammaBytes = 0);
-/// Standalone program: input 5, output 4, gamma in the kernel section.
-h13::Program encodeRmsNorm(Generation generation, h13::ElementwiseShape shape,
-                           std::uint16_t epsilon, const std::uint8_t *gamma = nullptr,
-                           std::size_t gammaBytes = 0);
-/// Activations of the form x * gate(x): the gate from one or two NE tables.
+/// Activations x * gate(x).
 enum class Activation : std::uint8_t { Silu, Gelu, GeluTanh, GeluSigmoid };
-/// Empty when encodeActivation covers the shape: H17, one row of every channel
-/// within the L2 and the sizes the Linux driver loads.
-std::string activationRefusal(Generation generation, Activation activation,
-                              h13::ElementwiseShape shape);
-/// Standalone program: input 5, output 4, the tables in the kernel section.
-h13::Program encodeActivation(Generation generation, Activation activation,
-                              h13::ElementwiseShape shape);
-
-/// Empty when encodePeBroadcast covers x op y: H17, C, H and W each equal or 1
-/// in one operand, any width, one row of every channel within the L2 and the
-/// sizes the Linux driver loads.
-std::string peBroadcastRefusal(Generation generation, h13::ElementwiseShape x,
-                               h13::ElementwiseShape y);
-/// Standalone program: inputs 5 (x) and 6 (y), output 4.
-h13::Program encodePeBroadcast(Generation generation, PeBinaryOp op,
-                               h13::ElementwiseShape x, h13::ElementwiseShape y);
+/// One operation of an H17 step program on fp16 [1, C, H, W] surfaces:
+///   RmsNorm      x * gamma / sqrt(mean(x^2 over W) + epsilon), gamma optional
+///   Elementwise  x op y, C, H and W each equal or 1 in one operand
+///   Matmul       x @ y or x @ y' over H and W, y with the C of x or 1
+struct StepOperation {
+    enum class Kind : std::uint8_t { RmsNorm, Activation, Elementwise, Matmul };
+    Kind kind = Kind::Activation;
+    // The inputs of the program count first, then the results of the
+    // operations before this one. y < 0: the constant.
+    int x = 0, y = -1;
+    std::uint16_t epsilon = 0;                      // fp16 bits
+    h16::Activation activation = h16::Activation::Silu;
+    PeBinaryOp elementwise = PeBinaryOp::Add;
+    bool transposeY = false;
+    // gamma [1, 1, W] or the second operand, row-major fp16. All zero: none.
+    h13::ElementwiseShape constantShape{};
+    const std::uint8_t *constant = nullptr;
+    std::size_t constantBytes = 0;
+};
+/// Empty when encodeSteps covers the operations: H17, one to three inputs that
+/// are all used, one result, at most 255 tasks, strips that fit the L2, and
+/// the sizes the Linux driver loads. Constants may lack their data here.
+std::string stepsRefusal(Generation generation,
+                         const std::vector<h13::ElementwiseShape> &inputs,
+                         const std::vector<StepOperation> &operations);
+/// One program: inputs 5 and up, output 4, constants in the kernel section.
+h13::Program encodeSteps(Generation generation,
+                         const std::vector<h13::ElementwiseShape> &inputs,
+                         const std::vector<StepOperation> &operations);
 }

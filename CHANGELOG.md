@@ -34,6 +34,16 @@ One entry per day the compiler changes. Newest first. Releases are tagged on Git
   256 MiB per segment or 512 MiB per program are refused by name. On an M5 Pro,
   525 programs ran bit-identical across runs; the measured errors are in
   [h17-transformer-ops.md](docs/ane/h17-transformer-ops.md).
+- H17: emit `matmul` of a runtime fp16 tensor with a second one or with a
+  constant, constant operands of the elementwise ops, and graphs of the
+  transformer ops as one program (`--schedule linked`). The rows of the left
+  operand are run-time kernels, up to 128 per task. Consecutive ops over the
+  same rows run on chunks whose values stay in the 2 MiB L2, so a whole SwiGLU
+  feed-forward block is one LOAD and one EXEC. The table tasks of `silu` and
+  `gelu` use all 16 NE cores instead of one, and tensors above 8 MiB run in
+  tiles that need fewer address translations. On an M5 Pro, 40 `matmul` programs
+  and 137 graphs ran bit-identical across runs, and every graph gave the same
+  bits as its ops run one by one.
 - H16G: open the three-program fused-attention-chain qualification gate after
   task t-6549 passed H=6 and H=8 on J616s at relative L2 7.50e-4 and
   7.49e-4 with zero DART faults. The QK, softmax, and PV program bytes are

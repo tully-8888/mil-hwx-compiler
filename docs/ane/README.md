@@ -35,4 +35,4 @@ Public Core ML is the supported application interface. Direct compilation and ex
 
 [H14 formula convolution and linked DRAM schedules](h14-conv.md) documents the M2 field map, compile-only MobileNet probes, generic envelope and ABI-v2 runner.
 
-[H17 transformer ops](h17-transformer-ops.md) documents the `rms_norm`, `silu`, `gelu` and elementwise programs: tasks, limits, errors and M5 Pro runs.
+[H17 transformer ops](h17-transformer-ops.md) documents the `rms_norm`, `silu`, `gelu`, `matmul` and elementwise programs and their linked graphs: tasks, limits, errors and M5 Pro runs.

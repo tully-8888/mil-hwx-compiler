@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 namespace ane::h16 {
@@ -4098,95 +4099,168 @@ TransformerAttentionProgram encodeFusedAttention(
     out.programFormatCode=heads==6?791:heads==8?1054:132*heads-1;
     out.revealed=headDimension==64&&(heads==6||heads==8);return out;
 }
-// H17 transformer steps on fp16 [1, C, H, W] surfaces: whole-tensor tasks that
-// hand fp16 surfaces over in DRAM scratch (BAR 3).
+// H17 transformer steps on fp16 [1, C, H, W] surfaces. A step is one task, or
+// one task per chunk of rows:
 //   rms_norm:    s = 1/sqrt(mean square(W)+epsilon), x*s, then *gamma
-//   silu, gelu:  a table of x (NE), the gate made from it (NE or PE), x*gate
+//   silu, gelu:  the gate from one or two tables of x (NE), x*gate
 //   elementwise: one two-source PE task; a source repeats along the axes it
 //                does not have
-// gamma stays in the kernel section (BAR 8). The PE staging, repeat flags,
-// reduction, bias and post-operation fields, the NE table task, the table
-// layout and the dependency words follow aurora-silicon/vane 3176eeb
-// (Vane/Pe.lean, Vane/Pool.lean, Vane/Lut.lean, Vane/Register.lean,
-// Vane/Backend/SyncAndEmit.lean):
+//   matmul:      the rows of x are the run-time kernels of an NE task over the
+//                columns of y. A PE task packs them by eight, value by value,
+//                so that the 16 cores take 128 rows. The NE turns y of x @ y'.
+// A result reaches the next step through the L2 where chunks of rows fit, else
+// through DRAM scratch (BAR 3). Constants stay in the kernel section, whose BAR
+// slot follows the surfaces. The PE staging, repeat flags, reduction, bias and
+// post-operation fields, the NE table and matmul tasks, the C/W exchange, the
+// table layout, the L2 ports with their live mask and the dependency words
+// follow aurora-silicon/vane 3176eeb (Vane/Pe.lean, Vane/Pool.lean,
+// Vane/Lut.lean, Vane/Matmul.lean, Vane/View.lean, Vane/Tiling.lean,
+// Vane/Register.lean, Vane/Backend/SyncAndEmit.lean):
 //   MIT License, Copyright (c) 2026 Bartosz Nitka
 namespace {
 using StepShape = h13::ElementwiseShape;
-constexpr U64 kStepL2 = 0x200000, kStepPage = 0x4000;
-constexpr U32 kStepScratch = 3, kStepInput = 6, kStepKernel = 8, kStepTable = 128;
-// A fp16 surface at an offset in a BAR slot, and the task that writes it.
-struct StepSurface { StepShape shape; U32 slot=kStepInput, offset=0; int writer=-1; };
+constexpr U64 kStepL2 = 0x200000, kStepPage = 0x4000, kStepSegment = 0x10000000;
+constexpr U32 kStepResident = 0, kStepScratch = 3, kStepInput = 6, kStepTable = 128;
+constexpr std::size_t kStepTasks = 255;  // the kernel stage names ids below 255
+// A fp16 surface: at an offset in a BAR slot, or at an L2 address.
+struct StepSurface {
+    StepShape shape{};
+    U32 slot=kStepInput, offset=0;
+    U32 pack=1;     // channels that share a row in DRAM, value by value
+    // Bytes between rows, planes and heads in DRAM. 0: contiguous.
+    U32 row=0, plane=0, head=0;
+    int writer=-1;  // the last task that writes it
+};
+// A task that lacks its ports, DMA words, header, output stage and BAR
+// records. `lanes` are the rows that an NE task takes as run-time kernels.
+struct StepTask {
+    Task task;
+    U32 ne=0;       // 0: PE, else the operation field of the header
+    StepSurface x, y, out, lanes;
+    bool two=false;
+    int table=-1;   // offset of an activation table in the kernel section
+    U32 live=0;     // 64 KiB blocks of the L2 that hold results
+};
 struct StepChain {
-    std::vector<Task> tasks;
-    U64 scratch=0;
-    U32 waits=0;  // 0x4104 waits for the engines used so far: NE bit 5, PE bit 22
+    std::vector<StepTask> tasks;
+    U32 kernels=0;           // BAR slot of the kernel section
+    U32 from=0, to=kStepL2;  // L2 for the staging of the next task
+    U32 live=0;
 };
 U32 stepRow(U32 width) { return U32(alignUp(2*U64(width),64)); }
+U32 residentRow(U32 width) { return 2*U32(alignUp(width,8)); }
+bool resident(const StepSurface &s) { return s.slot==kStepResident; }
+U32 packedRow(const StepSurface &s) { return s.row ? s.row : stepRow(s.shape.width*s.pack); }
+// The NE cores that the rows of a left operand feed.
+U32 stepLanes(const StepSurface &s) { return (s.shape.channels+s.pack-1)/s.pack; }
+U64 stepRows(StepShape s) { return U64(s.channels)*s.height; }
 // A surface in pages. Its tasks may be wider than it is, and the Linux driver
 // bounds the last row at 2 * width bytes of the task, so it reserves that.
 U64 stepBytes(StepShape s, U32 width) {
-    return alignUp((U64(s.channels)*s.height-1)*stepRow(s.width)+stepRow(width),kStepPage);
+    return alignUp((stepRows(s)-1)*stepRow(s.width)+stepRow(width),kStepPage);
 }
-// Scratch for the result of the next task.
-StepSurface stepScratch(StepChain &chain, StepShape s, U32 width) {
-    const StepSurface out{s,kStepScratch,U32(chain.scratch),int(chain.tasks.size())};
-    chain.scratch+=stepBytes(s,width);
-    return out;
+void addStep(StepChain &chain, StepTask step) {
+    step.live=chain.live;
+    chain.tasks.push_back(std::move(step));
 }
-// Adds a task that lacks its ports, DMA words, header, output stage and BAR
-// records. An NE task names the offset of its table in the kernel section. A
-// result outside the scratch is the program's: the last task.
-void addStep(StepChain &chain, Task t, const StepSurface &x, const StepSurface *y,
-             const StepSurface &out, int table=-1) {
-    const U32 id=U32(chain.tasks.size());
-    const bool last=out.slot!=kStepScratch, ne=table>=0;
+// Completes task `id`. `waits` holds the 0x4104 waits for the engines used by
+// the tasks before it (NE bit 5, PE bit 22), so the tasks run in order.
+void packStep(StepChain &chain, U32 id, U32 &waits) {
+    StepTask &step=chain.tasks[id];
+    Task &t=step.task;
     auto &r=t.registers;
+    const bool last=id+1==chain.tasks.size();
+    const U32 lanes=stepLanes(step.lanes);
+    const bool made=lanes && step.lanes.slot==kStepScratch;  // kernels of an earlier task
     t.header={id,0,(id ? 0u : 0x68u) | (last ? 0x04000000u : 0u),0,
               !id ? kDispatchLimitFirst : last ? kDispatchLimitFinal : kDispatchLimitMiddleH17,
-              0,0,0,(ne ? 0x10000u : 0u) | (last ? 9u : 1u)};
-    r[0x4104]=id ? 0x142 | chain.waits : 0x500172;
-    if (y) r[0x4108]=r[0x4104]; else if (!id) r[0x4108]=0x500130;
-    r[0x4148]=id ? 0x14a : 0x50017a;
-    chain.waits|=ne ? 1u<<5 : 1u<<22;
-    const auto strides=[&](U32 address, StepShape s) {
-        if (s.height>1) r[address]=stepRow(s.width);
-        if (s.channels>1) r[address+4]=s.height*stepRow(s.width);
+              0,0,last ? 0 : step.live,step.ne<<16 | (last ? 9u : 1u) | (made ? 2u : 0u)};
+    const auto port=[&](const StepSurface &s) {
+        return (resident(s) ? 0x100u : 0x142u) | (id ? waits : 0x500030u);
     };
-    r[0x4d08]=0xce; r[0x4d68]=0x1002031; strides(0x4d18,x.shape);
-    if (y) { r[0x4d0c]=0xce; r[0x4d6c]=0x1002031; strides(0x4d30,y->shape); }
-    r[0x5138]=0x1302031; strides(0x5110,out.shape);
-    if (ne) {
-        r[0x5500]=(id+1)<<16 | (last ? 0x2c0 : 0x240);
-        r[0x5610]=id<<16 | 0x21; r[0x5614]=kStepTable;  // fetches the table
-    } else if (last) r[0x5500]=0x80;
+    r[0x4104]=port(step.x);
+    if (step.two) r[0x4108]=port(step.y); else if (!id) r[0x4108]=0x500130;
+    // Bits 11:8 hold the channels per row, in the L2 as in the DMA format.
+    r[0x4148]=(resident(step.out) ? 0x40u : 0x4au) | step.out.pack<<8 | (id ? 0u : 0x500030u);
+    waits|=step.ne ? 1u<<5 : 1u<<22;
+    // In the L2 a reduction has no stride for an axis of length 1, the others do.
+    const bool reduces=r.count(0x4514), lone=reduces && r.at(0x000c)==1;
+    const auto held=[&](U32 address, const StepSurface &s, bool stride) {
+        const U32 row=residentRow(s.shape.width);
+        r[address]=s.offset;
+        if (!lone) r[address+4]=row;
+        if (stride) r[address+8]=s.shape.channels*row;
+    };
+    const auto strides=[&](U32 address, const StepSurface &s) {
+        const U32 row=packedRow(s);
+        if (s.shape.height>1) r[address]=row;
+        if (s.shape.channels>s.pack) r[address+4]=s.plane ? s.plane : s.shape.height*row;
+    };
+    if (resident(step.x)) held(0x4110,step.x,!reduces || step.x.shape.height>1);
+    else { r[0x4d08]=0xce; r[0x4d68]=0x1002031; strides(0x4d18,step.x); }
+    if (step.two && resident(step.y)) held(0x4124,step.y,true);
+    else if (step.two) { r[0x4d0c]=0xce; r[0x4d6c]=0x1002031; strides(0x4d30,step.y); }
+    if (resident(step.out)) held(0x414c,step.out,!reduces);
+    else { r[0x5138]=0x302031 | step.out.pack<<24; strides(0x5110,step.out); }
+    if (step.table>=0 || lanes)
+        r[0x5500]=(id+1)<<16 | 0x240 | (r.count(0x551c) ? 0x400 : 0) | (last ? 0x80 : 0);
+    else if (last) r[0x5500]=0x80;
+    if (step.table>=0) { r[0x5610]=id<<16 | 0x21; r[0x5614]=kStepTable; }  // fetches the table
+    if (lanes) {
+        // The kernels of an earlier task stay live until their last reader.
+        bool keep=false;
+        for (std::size_t i=id+1; i<chain.tasks.size(); ++i) {
+            const auto &later=chain.tasks[i].lanes;
+            keep|=made && later.shape.channels && later.slot==kStepScratch &&
+                later.writer==step.lanes.writer;
+        }
+        for (U32 lane=0; lane<16; ++lane)
+            if (lane>=lanes ? id>0 : made)
+                r[0x5520+4*lane]=id<<16 | (lane>=lanes ? 0x20 : keep ? 0xc1 : 0x41);
+    }
     if (last) {
         r[0x5900]=0x12; r[0x5904]=0xa000a0; r[0x5908]=id<<16 | 0xe0;
         r[0x5918]=0; r[0x5928]=0x7f0000; r[0x592c]=0x20010701;
     }
     packPlainGreedy(t);
-    const auto base=[&](U32 address, U32 slot, U32 offset, bool relocated=false) {
-        if (relocated) t.kernelRelocation=t.bytes.size()+4;
+    if (made) {  // a tenth header word names the task that made the kernels
+        std::vector<std::uint8_t> maker;
+        word(maker,U32(step.lanes.writer));
+        t.bytes.insert(t.bytes.begin()+4*t.header.size(),maker.begin(),maker.end());
+    }
+    std::size_t relocation=0;
+    const auto place=[&](U32 address, U32 slot, U32 offset) {
+        if (slot==chain.kernels) relocation=t.bytes.size()+4;
         r[address]=offset; r[address+4]=0;
         record(t,{address,address+4},taskBar(slot));
     };
-    const auto wait=[&](U32 address, int writer) {
+    const auto wait=[&](U32 address, int writer, bool ne) {
         r[address]=id<<16 | 0x21;
-        // Kind 1 of the wait for a scratch writer also covers batches.
-        if (writer>=0) r[address]|=1u<<28 | std::min<U32>(15,id-1-U32(writer))<<24;
+        // Kind 1 of the wait for a scratch writer also covers batches. The NE
+        // waits for the task before it.
+        if (ne && id) r[address]|=1u<<28;
+        else if (writer>=0) r[address]|=1u<<28 | std::min<U32>(15,id-1-U32(writer))<<24;
         record(t,{address},taskBar(4));
     };
-    if (ne) base(0x5618,kStepKernel,U32(table),true);
-    base(0x4d10,x.slot,x.offset);
-    if (y) base(0x4d28,y->slot,y->offset,y->slot==kStepKernel);
-    base(0x5108,out.slot,out.offset);
-    wait(0x4d00,x.writer);
-    if (y) wait(0x4d04,y->writer);
-    r[0x5100]=(last ? 0x1000021u : 0x10000e1u) | id<<16;
-    record(t,{0x5100},taskBar(4));
+    if (step.table>=0) place(0x5618,chain.kernels,U32(step.table));
+    if (lanes) place(0x5510,step.lanes.slot,step.lanes.offset);
+    if (lanes && !made) for (U32 lane=0; lane<lanes; ++lane) {
+        r[0x5520+4*lane]=id<<16 | 0x21;
+        record(t,{0x5520+4*lane},taskBar(4));
+    }
+    if (!resident(step.x)) place(0x4d10,step.x.slot,step.x.offset);
+    if (step.two && !resident(step.y)) place(0x4d28,step.y.slot,step.y.offset);
+    if (!resident(step.out)) place(0x5108,step.out.slot,step.out.offset);
+    t.kernelRelocation=relocation;
+    if (!resident(step.x)) wait(0x4d00,step.x.writer,step.ne);
+    if (step.two && !resident(step.y)) wait(0x4d04,step.y.writer,false);
+    if (!resident(step.out)) {
+        r[0x5100]=(step.out.slot==kStepScratch ? 0x10000e1u : 0x1000021u) | id<<16;
+        record(t,{0x5100},taskBar(4));
+    }
     if (t.bytes.size()/4>0x7ff) throw std::logic_error("transformer step exceeds TaskSize");
     t.header[0]=U32(t.bytes.size()/4)<<16 | id;
     store(t.bytes,0,t.header[0]);
-    chain.tasks.push_back(std::move(t));
 }
 // The size of a task and the L2 rows of a source: from, row, channels rows.
 void stepSize(Task &t, StepShape s, U32 tile) {
@@ -4200,65 +4274,93 @@ void stepStaging(Task &t, U32 address, U32 from, U32 row, U32 channels) {
     r[address]=from; r[address+4]=row;
     r[address+8]=r[address+12]=r[address+16]=channels*row;
 }
+// The most rows of a plane in a tile, 8 MiB. The engines walk a strip over all
+// rows and planes of a tile before the next strip, and on a longer way every
+// visit needs an address translation again.
+U32 nearRows(U32 width) { return 0x800000/stepRow(width); }
 // The channels of a reduction over W. The rows of the tensor are contiguous,
 // so they count as channels, at most 384, times a batch, whatever C and H are.
-U32 rowChannels(U64 rows) {
-    U32 n=U32(std::min<U64>(rows,kMaxMultiPassPeReduceChannels));
+U32 rowChannels(U64 rows, U32 most=kMaxMultiPassPeReduceChannels) {
+    U32 n=U32(std::min<U64>(rows,most));
     while (rows%n) --n;
     return n;
+}
+// L2 rows of a reduction in strips of 512 columns, then the ring of its result.
+U32 reductionRow(U32 width) { return 2*std::min<U32>(U32(alignUp(width,8)),512); }
+U32 reductionRows(const StepSurface &x, U32 from, U32 to) {
+    const U32 most=kMaxMultiPassPeReduceChannels;
+    if (from+2048>to) return 0;
+    const U32 width=x.shape.width;
+    return resident(x) ? most
+        : std::min({most,nearRows(width),(to-from-2048)/reductionRow(width)});
 }
 // 1/sqrt(mean square(W)+epsilon) of every row.
 void rootMeanSquareStep(StepChain &chain, float epsilon, const StepSurface &x,
                         const StepSurface &out) {
     const U32 width=x.shape.width, rows=x.shape.channels*x.shape.height;
-    const U32 n=rowChannels(rows), batch=rows/n;
-    const U32 row=2*std::min<U32>(U32(alignUp(width,8)),512);
-    Task t;
-    auto &r=t.registers;
-    stepSize(t,{n,1,width},1);
+    const U32 row=reductionRow(width);
+    const U32 n=rowChannels(rows,reductionRows(x,chain.from,chain.to)), batch=rows/n;
+    StepTask step;
+    auto &r=step.task.registers;
+    stepSize(step.task,{n,1,width},1);
     r[0x0010]=1; r[0x0020]=1; r[0x0024]=batch;
     r[0x003c]=0x50; r[0x0044]=9; r[0x004c]=0;
-    stepStaging(t,0x4110,0,row,n);
-    r[0x414c]=align64(n*row);
+    if (!resident(x)) stepStaging(step.task,0x4110,chain.from,row,n);
+    r[0x414c]=chain.from+(resident(x) ? 0 : align64(n*row));
     r[0x4500]=0x2010;  // square, sum, reciprocal root
     r[0x450c]=floatBits(epsilon); r[0x4514]=floatBits(float(1.0/width));
-    if (batch>1) { r[0x4d24]=n*stepRow(width); r[0x511c]=n*64; }
-    StepSurface from=x, to=out;
-    from.shape={n,1,width}; to.shape={n,1,1};
-    addStep(chain,std::move(t),from,nullptr,to);
+    if (batch>1) {
+        if (resident(x)) r[0x4120]=n*residentRow(width); else r[0x4d24]=n*stepRow(width);
+        if (resident(out)) r[0x415c]=n*residentRow(1); else r[0x511c]=n*stepRow(1);
+    }
+    step.x=x; step.out=out;
+    step.x.shape={n,1,width}; step.out.shape={n,1,1};
+    addStep(chain,std::move(step));
 }
 // L2 of one PE tile: the sources, then the ring of the direct result.
 struct StepTile { U32 k=0, height=0, row1=0, row2=0, source2=0, result=0; };
 // The widest strip (512 columns, 256 with two sources) that holds a row of
 // every channel, then the tallest tile. Height 0: nothing fits.
-StepTile stepTile(StepShape x, const StepShape *y, StepShape out) {
-    for (U32 k=y ? 8 : 9; k>=5; --k) for (U32 height=out.height; height; --height) {
-        const auto row=[&](StepShape s) {
-            // A source that repeats over H is fetched once: when several tiles
-            // read it, the L2 holds all of its columns.
-            const bool whole=s.height<out.height && height<out.height;
-            const U64 columns=alignUp(s.width,8);
-            return 2*(whole ? columns : std::min<U64>(columns,U64(1)<<k));
-        };
-        const auto bytes=[&](StepShape s) {
-            return alignUp((s.height>1 ? height : 1)*s.channels*row(s),64);
-        };
-        const U64 source2=bytes(x), result=source2+(y ? bytes(*y) : 0);
-        const U64 ring=std::max<U64>(2048,std::min<U32>(out.channels,4)*row(out)*height);
-        if (result+alignUp(ring,64)<=kStepL2)
-            return {k,height,U32(row(x)),y ? U32(row(*y)) : 0,U32(source2),U32(result)};
-    }
+StepTile stepTile(const StepSurface &x, const StepSurface *y, const StepSurface &out,
+                  U32 from=0, U32 to=kStepL2) {
+    const auto s=out.shape;
+    const auto repeats=[&](const StepSurface &v) {
+        return resident(v) && (v.shape.width<s.width || v.shape.height<s.height ||
+                               v.shape.channels<s.channels);
+    };
+    // The PE repeats a source of the L2 only in a tile of the whole height.
+    const bool whole=repeats(x) || (y && repeats(*y));
+    for (U32 k=y ? 8 : 9; k>=5; --k)
+        for (U32 height=std::min(s.height,nearRows(s.width));
+             height && (!whole || height==s.height); --height) {
+            const auto row=[&](StepShape v) {
+                // A source that repeats over H is fetched once: when several tiles
+                // read it, the L2 holds all of its columns.
+                const bool kept=v.height<s.height && height<s.height;
+                const U64 columns=alignUp(v.width,8);
+                return 2*(kept ? columns : std::min<U64>(columns,U64(1)<<k));
+            };
+            const auto bytes=[&](const StepSurface &v) -> U64 {
+                return resident(v) ? 0
+                    : alignUp((v.shape.height>1 ? height : 1)*v.shape.channels*row(v.shape),64);
+            };
+            const U64 source2=from+bytes(x), result=source2+(y ? bytes(*y) : 0);
+            const U64 ring=resident(out) ? 0
+                : std::max<U64>(2048,std::min<U32>(s.channels,4*out.pack)*row(s)*height);
+            if (result+alignUp(ring,64)<=to)
+                return {k,height,U32(row(x.shape)),y ? U32(row(y->shape)) : 0,U32(source2),U32(result)};
+        }
     return {};
 }
 // out = x op y, or x + bias.
 void peStep(StepChain &chain, U32 op, float bias, const StepSurface &x,
             const StepSurface *y, const StepSurface &out) {
     const auto s=out.shape;
-    const auto g=stepTile(x.shape,y ? &y->shape : nullptr,s);
+    const auto g=stepTile(x,y,out,chain.from,chain.to);
     if (!g.height) throw std::logic_error("PE step has no L2 tile");
-    Task t;
-    auto &r=t.registers;
-    stepSize(t,s,g.height);
+    StepTask step;
+    auto &r=step.task.registers;
+    stepSize(step.task,s,g.height);
     r[0x003c]=y ? 0x30 : 0x20;
     r[0x0044]=std::min((y ? 8 : 9)-g.k,ceilLog2(g.height))<<4 | g.k; r[0x004c]=0;
     // A source repeats over W (bit 0), H (1) or C (3); source 2 from bit 4.
@@ -4267,204 +4369,810 @@ void peStep(StepChain &chain, U32 op, float bias, const StepSurface &x,
             (v.channels<s.channels ? 8u : 0u);
     };
     if (y) r[0x0048]=repeats(x.shape) | repeats(y->shape)<<4;
-    stepStaging(t,0x4110,0,g.row1,x.shape.channels);
-    if (y) stepStaging(t,0x4124,g.source2,g.row2,y->shape.channels);
+    if (!resident(x)) stepStaging(step.task,0x4110,chain.from,g.row1,x.shape.channels);
+    if (y && !resident(*y)) stepStaging(step.task,0x4124,g.source2,g.row2,y->shape.channels);
     r[0x414c]=g.result;
-    if (y) r[0x4500]=op; else r[0x4504]=floatBits(bias);
-    addStep(chain,std::move(t),x,y,out);
+    if (op) r[0x4500]=op;
+    if (!y) r[0x4504]=floatBits(bias);
+    step.x=x; step.out=out; step.two=y;
+    if (y) step.y=*y;
+    addStep(chain,std::move(step));
 }
-// L2 rows of one NE table tile of 128 columns: x, then a 512-byte result ring.
-U32 tableRow(U32 width) { return 2*std::min<U32>(U32(alignUp(width,8)),128); }
-U32 tableTile(StepShape s) {
-    return U32(std::min<U64>(s.height,(kStepL2-512)/(U64(s.channels)*tableRow(s.width))));
+// How the 16 NE cores share a table task. One core takes 128 columns of a row:
+// 2^planes channels run at once, a strip is 128 or (on two cores) 256 columns
+// wide, and 2^units strips run at once.
+struct TableCores { U32 planes=0, wide=0, units=0, log=0; };
+TableCores tableCores(const StepShape &s) {
+    TableCores c;
+    c.planes=std::min<U32>(4,ceilLog2(s.channels));
+    c.wide=c.planes<4 && s.width>128;
+    c.units=std::min<U32>(3,4-c.planes-c.wide);
+    c.log=c.planes+c.wide+c.units;
+    return c;
 }
-// out = f(scale * (x + shift)), f from the table at an offset in the kernel section.
-void tableStep(StepChain &chain, int table, double shift, double scale, const StepSurface &x,
+// Bytes of the L2 that one row of x takes; behind the rows of a tile comes the
+// result ring, 512 bytes per core.
+U32 tableRow(const StepShape &s) {
+    return 2*std::min<U32>(U32(alignUp(s.width,8)),128u<<tableCores(s).wide);
+}
+U32 tableTile(const StepSurface &x, const StepSurface &out, U32 from=0, U32 to=kStepL2) {
+    const auto s=x.shape;
+    const U32 ring=resident(out) ? 0 : 512u<<tableCores(s).log;
+    if (from+ring>to) return 0;
+    if (resident(x)) return s.height;
+    const U32 near=std::max(1u,nearRows(s.width)/s.channels);
+    return U32(std::min<U64>(std::min(s.height,near),(to-from-ring)/(U64(s.channels)*tableRow(s))));
+}
+// f(scale * (x + shift)), f an activation table of the kernel section.
+void tableStep(StepChain &chain, U32 table, double shift, double scale, const StepSurface &x,
                const StepSurface &out) {
     const auto s=x.shape;
-    const U32 row=tableRow(s.width), tile=tableTile(s);
-    Task t;
-    auto &r=t.registers;
-    stepSize(t,s,tile);
-    r[0x0030]=0x14000; r[0x003c]=0; r[0x0040]=0; r[0x004c]=0x200000;
-    stepStaging(t,0x4110,0,row,s.channels);
-    r[0x414c]=align64(tile*s.channels*row);
+    const auto cores=tableCores(s);
+    const U32 row=tableRow(s), tile=tableTile(x,out,chain.from,chain.to);
+    if (!tile) throw std::logic_error("table step has no L2 tile");
+    StepTask step;
+    auto &r=step.task.registers;
+    stepSize(step.task,s,tile);
+    r[0x0030]=0x14000; r[0x003c]=cores.planes<<19; r[0x0040]=cores.wide<<3 | cores.units<<4;
+    r[0x004c]=0x200000;
+    if (!resident(x)) stepStaging(step.task,0x4110,chain.from,row,s.channels);
+    r[0x414c]=chain.from+(resident(x) ? 0 : align64(tile*s.channels*row));
     r[0x4900]=0x10082;
     r[0x4904]=0x103c08 | (shift ? 0u : 1u<<2) | 1u<<17;  // no input shift, table activation
     if (shift) { r[0x0050]=1; r[0x490c]=halfBits(shift); }
     r[0x4910]=halfBits(scale);
-    addStep(chain,std::move(t),x,nullptr,out,table);
+    step.x=x; step.out=out; step.ne=cores.log+1; step.table=int(table);
+    addStep(chain,std::move(step));
 }
-// The gate of an activation y = x * gate. silu is 1/(1+exp(-x)), the sigmoid
-// gelu the same of 1.702 * x, from the tables of exp and 1/u. The others are 1/2
-// plus an odd function f: erf(x/sqrt(2))/2, or tanh(sqrt(2/pi)*(x+0.044715*x^3))/2.
-bool exponentialGate(Activation a) {
-    return a==Activation::Silu || a==Activation::GeluSigmoid;
+// The strip of an NE task over W columns, 128 or 64 wide, and the steps down to
+// the parts that cover W: shifts of 128.
+struct StepStrip { U32 shift=0, cover=0; };
+StepStrip stepStrip(U32 width, U32 shift) {
+    const auto first=[](U32 w) {
+        U32 i=0;
+        while (i<6 && w%(128u>>i)) ++i;
+        return i;
+    };
+    const U32 strip=128u>>shift;
+    U32 cover=6;
+    for (U32 align : {8u,16u,32u,64u}) {
+        const U32 w=U32(alignUp(width,align)), rest=w%strip;
+        U32 c=w<=strip ? first(w) : first(strip);
+        if (w>strip && rest) c=std::max(c,first(rest));
+        cover=std::min(cover,std::min(4u,c));
+    }
+    return {shift,std::max(shift,cover)};
 }
+// L2 row of an NE source with strips of 128 >> shift columns.
+U32 stripRow(U32 width, U32 shift) {
+    return 2*std::min<U32>(U32(alignUp(width,8)),std::max(128u>>shift,32u));
+}
+// out = lanes @ y for every head: y holds K channels of N columns, each of up to
+// 16 lanes a row of K values or a pack of rows.
+void matmulStep(StepChain &chain, const StepSurface &lanes, U32 heads,
+                const StepSurface &y, const StepSurface &out) {
+    const U32 rows=lanes.shape.channels, inner=lanes.shape.width, width=y.shape.width;
+    const U32 m=stepLanes(lanes), chunk=packedRow(lanes);
+    const U32 f=ceilLog2(m), group=ceilLog2(lanes.pack), ring=512u<<(f+group);
+    const auto bytes=[&](U32 shift) {
+        return resident(y) ? 0 : align64(inner*stripRow(width,shift));
+    };
+    U32 shift=0;
+    while (shift<2 && U64(chain.from)+bytes(shift)+ring>chain.to) ++shift;
+    if (shift>1) throw std::logic_error("matmul step has no L2 tile");
+    const auto strip=stepStrip(width,shift);
+    const bool several=rows*heads>1;
+    StepTask step;
+    auto &r=step.task.registers;
+    r[0x0004]=width; r[0x0008]=1; r[0x000c]=inner;
+    r[0x0014]=width; r[0x0018]=1; r[0x001c]=rows;
+    if (heads>1) r[0x0024]=heads;
+    r[0x0028]=0x5000a041; r[0x0034]=1;
+    r[0x003c]=(alignUp(width,8)<=64 ? 4u : 0u) | strip.shift<<8 | strip.shift<<12 |
+        strip.cover<<16 | f<<19 | (several ? 1u<<29 : 0u);
+    r[0x0040]=group; r[0x004c]=0x200000;
+    if (!resident(y)) stepStaging(step.task,0x4110,chain.from,stripRow(width,shift),inner);
+    r[0x414c]=chain.from+bytes(shift);
+    r[0x4900]=0x10010082; r[0x4904]=0x103c00; r[0x4910]=0x3c00;
+    for (U32 lane=0; lane<m; ++lane) {
+        r[0x5560+4*lane]=lane*chunk; r[0x55a0+4*lane]=chunk;
+    }
+    if (several) r[0x551c]=(m>1 ? m : heads)*chunk;
+    if (heads>1) { r[0x5518]=lanes.head; r[0x4d24]=y.head; r[0x511c]=out.head; }
+    step.x=y; step.out=out; step.lanes=lanes; step.ne=f+1;
+    addStep(chain,std::move(step));
+}
+// Exchanges the C and W of up to 128 channels of every head: x holds r channels
+// of K columns, out K channels of r.
+void turnStep(StepChain &chain, U32 heads, const StepSurface &x, const StepSurface &out) {
+    const U32 rows=x.shape.channels, width=x.shape.width;
+    const U32 log=rows<=16 ? 0 : ceilLog2(rows)-4;
+    // Few channels of few columns would need another result staging at 128.
+    const bool narrow=rows>8 && rows<=16 && width<32;
+    const auto strip=stepStrip(width,narrow ? 1 : 0);
+    StepTask step;
+    auto &r=step.task.registers;
+    r[0x0004]=width; r[0x0008]=1; r[0x000c]=rows;
+    r[0x0014]=width; r[0x0018]=1; r[0x001c]=rows;
+    r[0x0024]=heads; r[0x0030]=1u<<(16+log) | 0x4000; r[0x0034]=1;
+    r[0x003c]=0x10200000 | (log ? 1u<<29 : 0u) | strip.shift<<8 | strip.shift<<12 | strip.cover<<16;
+    r[0x0040]=log; r[0x004c]=0x200000;
+    stepStaging(step.task,0x4110,chain.from,stripRow(width,strip.shift),rows);
+    r[0x414c]=chain.from+align64(rows*stripRow(width,strip.shift));
+    r[0x4904]=0x103c0c; r[0x4910]=0x3c00;
+    if (heads>1) { r[0x4d24]=x.head; r[0x511c]=out.head; }
+    step.x=x; step.out=out; step.ne=5;
+    addStep(chain,std::move(step));
+}
+// The tables of the activations: 2^u, 1/u, erf(x/sqrt(2))/2 and
+// tanh(sqrt(2/pi)*(x+0.044715*x^3))/2.
+enum class StepTable : std::uint8_t { Exp2, Inverse, Erf, Tanh };
 // An NE activation table: the input range, the results outside it, 33
 // samples, the slope and intercept of both tails, the step and the mode.
-void addTable(std::vector<std::uint8_t> &tables, const std::array<double,41> &v,
-              std::uint16_t step, std::uint16_t mode) {
+std::vector<std::uint8_t> stepTable(StepTable f) {
+    std::array<double,41> v{};
+    std::uint16_t step=5, mode=0x0a;
+    if (f==StepTable::Exp2) {            // from the samples 2^(i/32)
+        v[0]=-24; v[1]=16; v[3]=HUGE_VAL;
+        for (int i=0; i<33; ++i) v[4+i]=std::exp2(i/32.0);
+    } else if (f==StepTable::Inverse) {  // from the samples 32/i
+        mode=0x67; v[0]=-HUGE_VAL; v[1]=HUGE_VAL;
+        for (int i=1; i<33; ++i) v[4+i]=32.0/i;
+    } else {                             // from the samples f(i/8), odd
+        step=3; mode=0x60;
+        v[0]=-4; v[1]=4; v[2]=v[38]=-0.5; v[3]=v[40]=0.5;
+        for (int i=0; i<33; ++i) {
+            const double x=i/8.0;
+            v[4+i]=(f==StepTable::Erf ? std::erf(x*std::sqrt(0.5))
+                : std::tanh(std::sqrt(2/std::acos(-1.0))*(x+0.044715*x*x*x)))/2;
+        }
+    }
     std::array<std::uint16_t,kStepTable/2> words{};
     for (std::size_t i=0; i<v.size(); ++i) words[i]=halfBits(v[i]);
     words[41]=step; words[42]=mode;
+    std::vector<std::uint8_t> out;
     for (std::uint16_t w : words) {
-        tables.push_back(std::uint8_t(w));
-        tables.push_back(std::uint8_t(w>>8));
+        out.push_back(std::uint8_t(w));
+        out.push_back(std::uint8_t(w>>8));
+    }
+    return out;
+}
+// A value of a step program: an input, a constant or the result of a node.
+struct StepValue {
+    StepShape shape{};
+    StepSurface home;       // its place in DRAM
+    U64 bytes=0;            // what its tasks need there
+    int maker=-1, last=-1;  // the node that makes it, the last node that reads it
+    bool held=false;        // lives in the L2 only
+    U32 address=0;
+};
+struct StepNode {
+    enum class Kind : std::uint8_t { RootMeanSquare, Table, Pe, Matmul, Turn, Pack } kind;
+    int x=-1, y=-1, out=-1; // values
+    U32 op=0;               // of the PE
+    float number=0;         // epsilon or bias
+    U32 table=0;            // offset in the kernel section
+    double shift=0, scale=1;  // of the table's input
+    int rest=-1;            // the left operand again, for the rows after its last pack
+};
+struct StepGraph {
+    std::vector<StepValue> values;
+    std::vector<StepNode> nodes;
+    struct Constant { int value; const std::uint8_t *data; bool turned; };
+    std::vector<Constant> constants;
+    U64 constantBytes=0;    // also without the data
+    std::map<StepTable,U32> tables;
+};
+int addValue(StepGraph &g, StepShape s, StepSurface home={}) {
+    home.shape=s;
+    g.values.push_back({s,home});
+    return int(g.values.size())-1;
+}
+int addNode(StepGraph &g, StepNode node, StepShape result) {
+    node.out=addValue(g,result);
+    const int at=int(g.nodes.size());
+    g.values[node.out].maker=at;
+    // The tasks of a row-wise node are as wide as its result.
+    const bool wise=node.kind!=StepNode::Kind::Matmul && node.kind!=StepNode::Kind::Turn;
+    const U32 wide=wise ? result.width : 0;
+    for (int v : {node.x,node.y,node.rest,node.out}) if (v>=0) {
+        auto &value=g.values[v];
+        value.last=at;
+        value.bytes=std::max(value.bytes,stepBytes(value.shape,std::max(wide,value.shape.width)));
+    }
+    g.nodes.push_back(node);
+    return node.out;
+}
+// Rows of a constant in the kernel section, 64-byte aligned, C and W exchanged
+// when `turned`. Its tasks are `width` wide, see stepBytes. Without data only
+// its size counts.
+int addConstant(StepGraph &g, U32 slot, StepShape s, U32 width, const std::uint8_t *data,
+                bool turned) {
+    const int v=addValue(g,s,{s,slot,U32(g.constantBytes)});
+    g.constantBytes+=(stepRows(s)-1)*stepRow(s.width)+stepRow(width);
+    g.constants.push_back({v,data,turned});
+    return v;
+}
+U32 addTable(StepGraph &g, StepTable f) {
+    const auto [at,fresh]=g.tables.emplace(f,U32(g.constantBytes));
+    if (fresh) g.constantBytes+=kStepTable;
+    return at->second;
+}
+// Only materialize the kernel section after the driver bounds have passed.
+// During shape checking even a missing blob can describe a very large tensor.
+void writeConstants(const StepGraph &g, std::vector<std::uint8_t> &bytes) {
+    bytes.resize(g.constantBytes,0);
+    for (const auto &[f,offset] : g.tables) {
+        const auto table=stepTable(f);
+        std::copy(table.begin(),table.end(),bytes.begin()+offset);
+    }
+    for (const auto &[v,data,turned] : g.constants) {
+        const auto &home=g.values[v].home;
+        const auto s=home.shape;
+        const std::size_t plane=std::size_t(s.height)*s.width, row=stepRow(s.width);
+        for (U32 c=0; c<s.channels; ++c) for (U32 h=0; h<s.height; ++h) {
+            auto *out=bytes.data()+home.offset+(std::size_t(c)*s.height+h)*row;
+            const auto *in=data+2*c*plane;
+            if (!turned) std::memcpy(out,in+2*h*s.width,2*s.width);
+            else for (U32 w=0; w<s.width; ++w)
+                std::memcpy(out+2*w,in+2*(std::size_t(w)*s.height+h),2);
+        }
     }
 }
-std::vector<std::uint8_t> gateTables(Activation a) {
-    std::vector<std::uint8_t> tables;
-    std::array<double,41> v{};
-    if (exponentialGate(a)) {
-        // 2^u from the samples 2^(i/32), then 1/u from the samples 32/i.
-        v[0]=-24; v[1]=16; v[3]=HUGE_VAL;
-        for (int i=0; i<33; ++i) v[4+i]=std::exp2(i/32.0);
-        addTable(tables,v,5,0x0a);
-        v={-HUGE_VAL,HUGE_VAL};
-        for (int i=1; i<33; ++i) v[4+i]=32.0/i;
-        addTable(tables,v,5,0x67);
-        return tables;
+// Whether a node works row by row: every operand has all the rows of the result,
+// or one row for all.
+bool rowWise(const StepGraph &g, const StepNode &n) {
+    if (n.kind==StepNode::Kind::Matmul || n.kind==StepNode::Kind::Turn) return false;
+    const U64 rows=stepRows(g.values[n.out].shape);
+    bool same=true;
+    for (int v : {n.x,n.y}) if (v>=0) {
+        const U64 own=stepRows(g.values[v].shape);
+        same&=own==rows || own==1;
     }
-    // f from the samples f(i/8), odd.
-    v[0]=-4; v[1]=4; v[2]=v[38]=-0.5; v[3]=v[40]=0.5;
-    for (int i=0; i<33; ++i) {
-        const double x=i/8.0;
-        v[4+i]=(a==Activation::Gelu ? std::erf(x*std::sqrt(0.5))
-            : std::tanh(std::sqrt(2/std::acos(-1.0))*(x+0.044715*x*x*x)))/2;
+    return same;
+}
+// The end of the nodes from `first` on that take the same chunks of rows.
+std::size_t rowRun(const StepGraph &g, std::size_t first) {
+    std::size_t end=first;
+    const U64 rows=stepRows(g.values[g.nodes[first].out].shape);
+    while (end<g.nodes.size() && rowWise(g,g.nodes[end]) &&
+           stepRows(g.values[g.nodes[end].out].shape)==rows) ++end;
+    return end;
+}
+// Consecutive nodes on chunks of `rows` rows, or one node on whole tensors (0).
+struct StepRun { std::size_t first=0, end=0; U32 rows=0; };
+struct StepRoom { U32 from=0, to=kStepL2; };
+// `n` rows of a value from row `at` on, or its single row.
+StepSurface rowsOf(const StepValue &v, U64 at, U32 n) {
+    StepSurface s=v.home;
+    if (v.held) { s.slot=kStepResident; s.offset=v.address; }
+    else if (stepRows(v.shape)==1) return s;
+    else s.offset+=U32(at/s.pack*packedRow(s));
+    s.shape={n,1,v.shape.width};
+    return s;
+}
+bool stepFits(const StepNode &n, const StepSurface &x, const StepSurface &y,
+              const StepSurface &out, const StepRoom &room) {
+    switch (n.kind) {
+    case StepNode::Kind::RootMeanSquare: return reductionRows(x,room.from,room.to);
+    case StepNode::Kind::Table: return tableTile(x,out,room.from,room.to);
+    default: return stepTile(x,n.y<0 ? nullptr : &y,out,room.from,room.to).height;
     }
-    addTable(tables,v,3,0x60);
-    return tables;
 }
-std::string stepRefusal(Generation gen, StepShape s) {
-    if (gen!=Generation::H17) return "transformer steps are encoded for H17 only";
-    if (!s.channels || !s.height || !s.width ||
-        s.channels>0xffff || s.height>0xffff || s.width>0xffff)
-        return "C, H and W must be 1..65535";
-    return {};
+// A value of a node on whole tensors. Its rows are contiguous, so a node that
+// works row by row splits them into C and H as it likes: into one plane, because
+// planes that lie far apart cost an address translation per visit. A table gets
+// the planes that keep four NE cores busy, as many as the DRAM feeds.
+StepSurface wholeOf(const StepGraph &g, const StepNode &n, int v) {
+    if (v<0) return {};
+    StepSurface s=g.values[v].home;
+    if (!rowWise(g,n)) return s;
+    const U64 rows=stepRows(s.shape);
+    const U32 width=s.shape.width;
+    const bool table=n.kind==StepNode::Kind::Table;
+    for (const U32 planes : {table ? std::min(16u,(width+511)/width) : 1u,1u})
+        for (U32 c=planes; c<=std::min<U64>(rows,2048); ++c)
+            if (!(rows%c) && rows/c<=0xffff) {
+                s.shape={c,U32(rows/c),width};
+                return s;
+            }
+    return s;
 }
-const char *const kStepL2Refusal="one row of every channel exceeds the 2 MiB L2";
-// The program of a chain; `wide` is the width of the tasks on its surfaces.
-// Not empty when the Linux driver does not load it: it takes 256 MiB per
-// segment and 512 MiB in all, with the task text and a page after it.
-std::string finishSteps(Generation gen, const StepChain &chain, U32 wide,
-                        std::initializer_list<StepShape> inputs, StepShape output,
-                        std::vector<std::uint8_t> constants, h13::Program &p) {
-    const auto tensor=[&](StepShape v, U32 index) {
-        const U64 row=stepRow(v.width), plane=row*v.height;
-        return h13::TensorLayout{index,{1,v.channels,v.height,v.width,plane,row},
-                                 stepBytes(v,wide)};
+bool wholeFits(const StepGraph &g, const StepNode &n) {
+    if (n.kind==StepNode::Kind::Pack) return true;
+    return stepFits(n,wholeOf(g,n,n.x),wholeOf(g,n,n.y),wholeOf(g,n,n.out),{});
+}
+// Gives the held values of a run on `rows` rows their L2 addresses, and every
+// node the largest range that is left for its staging. Empty when a node does
+// not fit.
+std::vector<StepRoom> placeRun(StepGraph &g, const StepRun &run, U32 rows) {
+    struct Range { U32 from, to; int last; };
+    std::vector<Range> used;
+    std::vector<StepRoom> rooms;
+    for (std::size_t i=run.first; i<run.end; ++i) {
+        const auto &n=g.nodes[i];
+        auto &out=g.values[n.out];
+        used.erase(std::remove_if(used.begin(),used.end(),[&](const Range &r) {
+            return r.last<int(i);
+        }),used.end());
+        if (out.held) {
+            const U64 bytes=alignUp(U64(rows)*residentRow(out.shape.width),64);
+            U64 at=0;
+            for (const auto &r : used) if (at<r.to && r.from<at+bytes) at=r.to;
+            if (at+bytes>kStepL2) return {};
+            out.address=U32(at);
+            used.push_back({U32(at),U32(at+bytes),out.last});
+            std::sort(used.begin(),used.end(),[](const Range &a, const Range &b) {
+                return a.from<b.from;
+            });
+        }
+        StepRoom room{0,0};
+        U32 from=0;
+        for (const auto &r : used) {
+            if (r.from-from>room.to-room.from) { room.from=from; room.to=r.from; }
+            from=r.to;
+        }
+        if (kStepL2-from>room.to-room.from) { room.from=from; room.to=kStepL2; }
+        if (!stepFits(n,rowsOf(g.values[n.x],0,rows),
+                      n.y<0 ? StepSurface{} : rowsOf(g.values[n.y],0,rows),rowsOf(out,0,rows),room))
+            return {};
+        rooms.push_back(room);
+    }
+    return rooms;
+}
+// The 64 KiB blocks of the L2 with the results of a chunk of n rows that node i
+// writes or later nodes read.
+U32 heldBlocks(const StepGraph &g, const StepRun &run, std::size_t i, U32 n) {
+    U32 blocks=0;
+    for (std::size_t k=run.first; k<=i; ++k) {
+        const auto &v=g.values[g.nodes[k].out];
+        if (!v.held || v.last<int(i)) continue;
+        const U32 to=v.address+n*residentRow(v.shape.width);
+        for (U32 b=v.address>>16; b<=(to-1)>>16; ++b) blocks|=1u<<b;
+    }
+    return blocks;
+}
+U64 runTasks(const StepGraph &g, const StepRun &run) {
+    if (!run.rows) return 1;
+    return (stepRows(g.values[g.nodes[run.first].out].shape)+run.rows-1)/run.rows*(run.end-run.first);
+}
+// How a matmul walks its operands: heads at once, columns at a time, and the
+// first `packed` rows of a head in packs.
+struct StepMatmul {
+    U32 heads=1, rows=1, packed=0, pack=1, inner=1, width=1, columns=1;
+    bool held=false;
+};
+U64 headTasks(const StepMatmul &p) {
+    return (U64(p.packed)+16*p.pack-1)/(16*p.pack)+(U64(p.rows)-p.packed+15)/16;
+}
+StepMatmul matmulPlan(const StepGraph &g, const StepNode &n, bool load) {
+    const auto &a=g.values[n.x], &b=g.values[n.y];
+    const U32 heads=b.shape.channels;
+    StepMatmul p{heads,U32(stepRows(g.values[n.out].shape)/heads),0,a.home.pack,
+                 b.shape.height,b.shape.width,b.shape.width};
+    if (p.pack>1) p.packed=U32(stepRows(a.shape)/heads);
+    // Several tasks read the right operand from the L2, one head at a time, in
+    // slices that leave 128 KiB for staging.
+    const U32 most=U32((kStepL2-0x20000)/(2*p.inner))&~31u;
+    if (load && headTasks(p)>1 && most) {
+        const U32 slices=(p.width+most-1)/most;
+        p.columns=std::min(p.width,U32(alignUp((p.width+slices-1)/slices,32)));
+        p.held=true;
+    }
+    return p;
+}
+U64 matmulTasks(const StepMatmul &p) {
+    if (!p.held) return headTasks(p);
+    return U64(p.heads)*((p.width+p.columns-1)/p.columns)*(headTasks(p)+1);
+}
+void emitMatmul(StepChain &chain, StepGraph &g, const StepNode &n, const StepMatmul &p) {
+    const auto &b=g.values[n.y].home;
+    auto &result=g.values[n.out].home;
+    const U32 row=stepRow(p.width), together=p.held ? 1 : p.heads;
+    for (U32 head=0; head<p.heads; head+=together)
+        for (U32 column=0; column<p.width; column+=p.columns) {
+            const U32 width=std::min(p.columns,p.width-column);
+            StepSurface y=b;
+            y.row=row; y.head=p.inner*row; y.offset+=head*y.head+2*column;
+            if (p.held) {
+                const U32 bytes=p.inner*residentRow(width);
+                const StepSurface held{{1,p.inner,width},kStepResident,0};
+                chain.from=align64(bytes); chain.live=(2u<<((bytes-1)>>16))-1;
+                y.shape=held.shape;
+                peStep(chain,0,0,y,nullptr,held);
+                y=held;
+            }
+            y.shape={p.inner,1,width};
+            for (U32 at=0; at<p.rows;) {
+                // Whole packs first, then single rows.
+                const bool packs=at<p.packed;
+                StepSurface lanes=g.values[packs || n.rest<0 ? n.x : n.rest].home, out=result;
+                const U32 rows=packs ? p.packed : p.rows, m=std::min(16*lanes.pack,rows-at);
+                lanes.head=rows/lanes.pack*packedRow(lanes);
+                lanes.offset+=head*lanes.head+at/lanes.pack*packedRow(lanes);
+                lanes.shape={m,1,p.inner};
+                out.shape={m,1,width};
+                out.row=row; out.head=p.rows*row; out.offset+=head*out.head+at*row+2*column;
+                matmulStep(chain,lanes,together,y,out);
+                at+=m;
+            }
+            chain.from=chain.live=0;
+        }
+    result.writer=int(chain.tasks.size())-1;
+}
+// Packs the rows of every head, 512 of a head at a time: they count as channels.
+constexpr U32 kPackRows = 512;
+void emitPack(StepChain &chain, StepGraph &g, const StepNode &n) {
+    const auto &x=g.values[n.x];
+    auto &result=g.values[n.out];
+    const auto [heads,rows,width]=result.shape;
+    const U32 pack=result.home.pack, row=stepRow(width), line=packedRow(result.home);
+    for (U32 at=0; at<rows; at+=kPackRows) {
+        StepSurface from=x.home, to=result.home;
+        from.shape=to.shape={std::min(kPackRows,rows-at),heads,width};
+        from.offset+=at*row; from.plane=row; from.row=U32(stepRows(x.shape)/heads)*row;
+        to.offset+=at/pack*line; to.plane=line; to.row=rows/pack*line;
+        peStep(chain,0,0,from,nullptr,to);
+    }
+    result.home.writer=int(chain.tasks.size())-1;
+}
+// Turns [heads, N, K] into [heads, K, N], 128 of the N rows at a time.
+void emitTurn(StepChain &chain, StepGraph &g, const StepNode &n) {
+    const auto &x=g.values[n.x].home;
+    auto &result=g.values[n.out].home;
+    const auto s=x.shape;
+    const U32 row=stepRow(s.width), turned=stepRow(s.height);
+    for (U32 at=0; at<s.height; at+=128) {
+        StepSurface from=x, to=result;
+        const U32 rows=std::min<U32>(128,s.height-at);
+        from.shape={rows,1,s.width}; from.offset+=at*row; from.head=s.height*row;
+        to.shape={s.width,1,rows}; to.row=turned; to.head=s.width*turned; to.offset+=2*at;
+        turnStep(chain,s.channels,from,to);
+    }
+    result.writer=int(chain.tasks.size())-1;
+}
+void emitRun(StepChain &chain, StepGraph &g, const StepRun &run) {
+    const auto emit=[&](const StepNode &n, const StepSurface &x, const StepSurface &y,
+                        const StepSurface &out) {
+        switch (n.kind) {
+        case StepNode::Kind::RootMeanSquare: rootMeanSquareStep(chain,n.number,x,out); break;
+        case StepNode::Kind::Table: tableStep(chain,n.table,n.shift,n.scale,x,out); break;
+        default: peStep(chain,n.op,n.number,x,n.y<0 ? nullptr : &y,out);
+        }
+        if (!resident(out)) g.values[n.out].home.writer=int(chain.tasks.size())-1;
     };
-    for (const auto &v : inputs) p.inputs.push_back(tensor(v,5+U32(p.inputs.size())));
-    p.output=tensor(output,4);
+    if (!run.rows) {
+        const auto &n=g.nodes[run.first];
+        emit(n,wholeOf(g,n,n.x),wholeOf(g,n,n.y),wholeOf(g,n,n.out));
+        return;
+    }
+    const U64 rows=stepRows(g.values[g.nodes[run.first].out].shape);
+    const auto rooms=placeRun(g,run,run.rows);
+    for (U64 at=0; at<rows; at+=run.rows) {
+        const U32 count=U32(std::min<U64>(run.rows,rows-at));
+        for (std::size_t i=run.first; i<run.end; ++i) {
+            const auto &n=g.nodes[i];
+            const auto &room=rooms.at(i-run.first);
+            chain.from=room.from; chain.to=room.to; chain.live=heldBlocks(g,run,i,count);
+            emit(n,rowsOf(g.values[n.x],at,count),
+                 n.y<0 ? StepSurface{} : rowsOf(g.values[n.y],at,count),
+                 rowsOf(g.values[n.out],at,count));
+        }
+    }
+    chain.from=chain.live=0; chain.to=kStepL2;
+}
+// The program of a chain. Not empty when the Linux driver does not load it: it
+// takes 256 MiB per segment and 512 MiB in all, with the task text and a page
+// after it.
+std::string finishSteps(Generation gen, StepChain &chain, const StepGraph &g, std::size_t inputs,
+                        U64 scratch, h13::Program *out) {
+    h13::Program p;
+    const auto tensor=[&](const StepValue &v, U32 index) {
+        const U64 row=stepRow(v.shape.width), plane=row*v.shape.height;
+        return h13::TensorLayout{index,{1,v.shape.channels,v.shape.height,v.shape.width,plane,row},
+                                 v.bytes};
+    };
+    for (std::size_t i=0; i<inputs; ++i) p.inputs.push_back(tensor(g.values[i],5+U32(i)));
+    p.output=tensor(g.values[g.nodes.back().out],4);
     p.task=streamPrologue(gen);
-    for (const auto &t : chain.tasks) {
+    U32 waits=0;
+    for (U32 id=0; id<chain.tasks.size(); ++id) {
+        packStep(chain,id,waits);
+        const auto &t=chain.tasks[id].task;
         p.task.resize((p.task.size()+15)&~std::size_t(15),0);
         if (t.kernelRelocation) p.kernelRelocations.push_back(p.task.size()+t.kernelRelocation);
         p.task.insert(p.task.end(),t.bytes.begin(),t.bytes.end());
     }
     p.firstTaskBytes=p.task.size(); p.taskCount=U32(chain.tasks.size());
     p.constantOffsetBytes=(p.task.size()+63)&~std::size_t(63);
-    p.constants=std::move(constants);
-    p.constants.resize((p.constants.size()+63)&~std::size_t(63),0);
-    p.scratchAllocationBytes=chain.scratch;
+    p.scratchAllocationBytes=scratch;
     p.formulaBuilt=true;
-    U64 load=alignUp(p.task.size(),kStepPage)+kStepPage+alignUp(p.constants.size(),kStepPage);
-    U64 largest=0;
+    U64 load=alignUp(p.task.size(),kStepPage)+kStepPage, largest=0;
     const auto count=[&](U64 bytes) { load+=bytes; largest=std::max(largest,bytes); };
     for (const auto &v : p.inputs) count(v.allocationBytes);
-    count(p.output.allocationBytes); count(chain.scratch);
+    count(p.output.allocationBytes); count(scratch); count(alignUp(g.constantBytes,kStepPage));
     if (load>0x20000000) return "the program exceeds the 512 MiB the Linux driver loads";
-    if (largest>0x10000000)
-        return "a surface or the scratch exceeds the 256 MiB segment limit of the Linux driver";
+    if (largest>kStepSegment)
+        return "a segment exceeds the 256 MiB limit of the Linux driver";
+    if (out) {
+        writeConstants(g,p.constants);
+        *out=std::move(p);
+    }
     return {};
 }
-std::string buildRmsNorm(Generation gen, StepShape s, std::uint16_t epsilon,
-                         const std::uint8_t *gamma, std::size_t gammaBytes, h13::Program &p) {
-    if (auto why=stepRefusal(gen,s); !why.empty()) return why;
-    if (!finiteHalf(epsilon) || !(halfValue(epsilon)>0))
-        return "epsilon must be a positive finite fp16 value";
-    if (gammaBytes && gammaBytes!=2*std::size_t(s.width)) return "gamma must hold W fp16 values";
-    const U64 rows=U64(s.channels)*s.height;
-    if (rows/rowChannels(rows)>0xffff)
-        return "C * H rows do not split into 65535 batches of up to 384";
-    const StepSurface input{s}, output{s,kStepInput+1};
-    const StepShape perRow{s.channels,s.height,1}, perColumn{1,1,s.width};
-    if (!stepTile(s,&perRow,s).height || !stepTile(s,&perColumn,s).height) return kStepL2Refusal;
-    StepChain chain;
-    const auto scale=stepScratch(chain,perRow,s.width);
-    rootMeanSquareStep(chain,float(halfValue(epsilon)),input,scale);
-    // |x*s| is at most sqrt(W), so gamma comes last and nothing overflows early.
-    const auto scaled=gammaBytes ? stepScratch(chain,s,s.width) : output;
-    peStep(chain,U32(PeBinaryOp::Mul),0,input,&scale,scaled);
-    std::vector<std::uint8_t> constants(gammaBytes);
-    if (gammaBytes) {
-        const StepSurface weight{perColumn,kStepKernel};
-        peStep(chain,U32(PeBinaryOp::Mul),0,scaled,&weight,output);
-        if (gamma) constants.assign(gamma,gamma+gammaBytes);
+// Matmuls keep their order. Every other operation moves behind the matmuls
+// that it does not feed, next to the operations that share its rows.
+std::vector<std::size_t> stepOrder(std::size_t inputs, const std::vector<StepOperation> &operations) {
+    const std::size_t n=operations.size();
+    const auto turns=[&](std::size_t i) { return operations[i].kind==StepOperation::Kind::Matmul; };
+    std::vector<std::size_t> before(n,n), order(n);
+    for (std::size_t i=n; i--;) {
+        if (turns(i)) before[i]=i;
+        for (int v : {operations[i].x,operations[i].y}) if (v>=int(inputs)) {
+            auto &own=before[std::size_t(v)-inputs];
+            own=std::min(own,before[i]);
+        }
     }
-    return finishSteps(gen,chain,s.width,{s},s,std::move(constants),p);
+    std::iota(order.begin(),order.end(),std::size_t(0));
+    std::stable_sort(order.begin(),order.end(),[&](std::size_t a, std::size_t b) {
+        return std::pair(before[a],turns(a))<std::pair(before[b],turns(b));
+    });
+    return order;
 }
-std::string buildActivation(Generation gen, Activation a, StepShape s, h13::Program &p) {
-    if (auto why=stepRefusal(gen,s); !why.empty()) return why;
-    if (!tableTile(s) || !stepTile(s,nullptr,s).height || !stepTile(s,&s,s).height)
-        return kStepL2Refusal;
-    const StepSurface input{s}, output{s,kStepInput+1};
-    const bool exponential=exponentialGate(a);
-    StepChain chain;
-    const auto table=stepScratch(chain,s,s.width);
-    tableStep(chain,0,0,!exponential ? 1 : (a==Activation::Silu ? -1 : -1.702)/std::log(2.0),
-              input,table);
-    const auto gate=stepScratch(chain,s,s.width);
-    if (exponential) tableStep(chain,kStepTable,1,1,table,gate);
-    else peStep(chain,0,0.5f,table,nullptr,gate);
-    peStep(chain,U32(PeBinaryOp::Mul),0,input,&gate,output);
-    return finishSteps(gen,chain,s.width,{s},s,gateTables(a),p);
+// The nodes of the operations. Not empty when one is outside the envelope.
+std::string lowerSteps(StepGraph &g, U32 kernels, bool packs, const std::vector<StepShape> &inputs,
+                       const std::vector<StepOperation> &operations) {
+    using Kind=StepOperation::Kind;
+    using Node=StepNode::Kind;
+    const auto sized=[](StepShape s) {
+        return s.channels && s.height && s.width &&
+            s.channels<=0xffff && s.height<=0xffff && s.width<=0xffff;
+    };
+    const char *const range="C, H and W must be 1..65535";
+    for (std::size_t i=0; i<inputs.size(); ++i) {
+        if (!sized(inputs[i])) return range;
+        addValue(g,inputs[i],{inputs[i],kStepInput+U32(i)});
+    }
+    std::vector<int> made(operations.size(),-1);
+    for (const std::size_t at : stepOrder(inputs.size(),operations)) {
+        const auto &o=operations[at];
+        const auto value=[&](int v) {
+            return v<int(inputs.size()) ? v : made[std::size_t(v)-inputs.size()];
+        };
+        const int x=value(o.x);
+        const auto s=g.values[x].shape;
+        const auto multiply=[&](int a, int b) {
+            return addNode(g,{Node::Pe,a,b,-1,U32(PeBinaryOp::Mul)},s);
+        };
+        if (o.kind==Kind::RmsNorm) {
+            if (!finiteHalf(o.epsilon) || !(halfValue(o.epsilon)>0))
+                return "epsilon must be a positive finite fp16 value";
+            const bool affine=o.constantShape.width;
+            const auto &c=o.constantShape;
+            if (affine && (c.channels!=1 || c.height!=1 || c.width!=s.width))
+                return "gamma must hold W fp16 values";
+            const U64 rows=stepRows(s);
+            if (rows/rowChannels(rows)>0xffff)
+                return "C * H rows do not split into 65535 batches of up to 384";
+            StepNode root{Node::RootMeanSquare,x};
+            root.number=float(halfValue(o.epsilon));
+            const int scale=addNode(g,root,{s.channels,s.height,1});
+            // |x*s| is at most sqrt(W), so gamma comes last and nothing overflows early.
+            made[at]=multiply(x,scale);
+            if (affine) made[at]=multiply(made[at],addConstant(g,kernels,c,c.width,o.constant,false));
+        } else if (o.kind==Kind::Activation) {
+            // y = x * gate. silu's gate is 1/(1+exp(-x)), the sigmoid gelu's the
+            // same of 1.702 * x: two tables. The others are 1/2 plus an odd table.
+            const bool silu=o.activation==Activation::Silu;
+            StepNode table{Node::Table,x}, gate{Node::Pe};
+            if (silu || o.activation==Activation::GeluSigmoid) {
+                table.table=addTable(g,StepTable::Exp2);
+                table.scale=(silu ? -1 : -1.702)/std::log(2.0);
+                gate.kind=Node::Table; gate.table=addTable(g,StepTable::Inverse); gate.shift=1;
+            } else {
+                table.table=addTable(g,o.activation==Activation::Gelu ? StepTable::Erf : StepTable::Tanh);
+                gate.number=0.5f;
+            }
+            gate.x=addNode(g,table,s);
+            made[at]=multiply(x,addNode(g,gate,s));
+        } else if (o.kind==Kind::Elementwise) {
+            const auto t=o.y<0 ? o.constantShape : g.values[value(o.y)].shape;
+            if (!sized(t)) return range;
+            const auto fit=[](U32 a, U32 b) { return a==b || a==1 || b==1; };
+            if (!fit(s.channels,t.channels) || !fit(s.height,t.height) || !fit(s.width,t.width))
+                return "the operands need the same C, H and W or 1";
+            const int y=o.y<0
+                ? addConstant(g,kernels,t,std::max(s.width,t.width),o.constant,false) : value(o.y);
+            made[at]=addNode(g,{Node::Pe,x,y,-1,U32(o.elementwise)},
+                {std::max(s.channels,t.channels),std::max(s.height,t.height),std::max(s.width,t.width)});
+        } else {
+            const auto t=o.y<0 ? o.constantShape : g.values[value(o.y)].shape;
+            if (!sized(t)) return range;
+            const StepShape b=o.transposeY ? StepShape{t.channels,t.width,t.height} : t;
+            if (b.height!=s.width) return "the rows of x need the K values of the rows of y";
+            if (b.channels!=1 && b.channels!=s.channels)
+                return "the right operand needs the C of x or 1";
+            if (s.width>0x8000) return "a row of x exceeds the 64 KiB of a run-time kernel";
+            if (U64(align64(b.height*stripRow(b.width,1)))+0x2000>kStepL2)
+                return "a strip of the right operand exceeds the 2 MiB L2";
+            // Packs of eight rows, fewer where a pack exceeds the 64 KiB of a core.
+            StepNode product{Node::Matmul,x};
+            const U64 rows=stepRows(s)/b.channels;
+            U32 pack=packs && rows>32 ? 8 : 1;
+            while (pack>1 && (stepRow(s.width*pack)>0x10000 ||
+                              align64(b.height*stripRow(b.width,1))+0x2000*pack>kStepL2)) pack/=2;
+            if (pack>1) {
+                product.x=addNode(g,{Node::Pack,x},{b.channels,U32(rows-rows%pack),s.width});
+                g.values[product.x].home.pack=pack;
+                if (rows%pack) product.rest=x;
+            }
+            int y=o.y<0 ? addConstant(g,kernels,b,b.width,o.constant,o.transposeY) : value(o.y);
+            if (o.y>=0 && o.transposeY) {
+                y=addNode(g,{Node::Turn,y},b);
+                // The Linux driver bounds each 128 of the N rows as if the task
+                // had not turned them.
+                const U64 row=stepRow(b.width);
+                for (U32 from=0; from<b.width; from+=128)
+                    g.values[y].bytes=std::max(g.values[y].bytes,alignUp(2*(U64(from)+b.height)+
+                        (std::min<U32>(128,b.width-from)-1)*row+(b.channels-1)*b.height*row,kStepPage));
+            }
+            product.y=y;
+            made[at]=addNode(g,product,{s.channels,s.height,b.width});
+        }
+        if (g.constantBytes>kStepSegment)
+            return "the kernel section exceeds the 256 MiB segment limit of the Linux driver";
+    }
+    return {};
 }
-std::string buildPeBroadcast(Generation gen, PeBinaryOp op, StepShape x, StepShape y,
-                             h13::Program &p) {
-    for (const auto &s : {x,y}) if (auto why=stepRefusal(gen,s); !why.empty()) return why;
-    const auto fit=[](U32 a, U32 b) { return a==b || a==1 || b==1; };
-    if (!fit(x.channels,y.channels) || !fit(x.height,y.height) || !fit(x.width,y.width))
-        return "the operands need the same C, H and W or 1";
-    const StepShape s{std::max(x.channels,y.channels),std::max(x.height,y.height),
-                      std::max(x.width,y.width)};
-    if (!stepTile(x,&y,s).height) return kStepL2Refusal;
-    const StepSurface source1{x}, source2{y,kStepInput+1}, output{s,kStepInput+2};
-    StepChain chain;
-    peStep(chain,U32(op),0,source1,&source2,output);
-    return finishSteps(gen,chain,s.width,{x,y},s,{},p);
+// Runs of nodes: chunks of rows whose results stay in the L2, or whole tensors.
+std::vector<StepRun> stepRuns(StepGraph &g, bool chunks) {
+    std::vector<StepRun> runs;
+    for (std::size_t first=0; first<g.nodes.size();) {
+        const std::size_t end=chunks ? rowRun(g,first) : first;
+        StepRun run{first,std::max(end,first+1)};
+        // Chunks pay off with a result in the L2, or when a whole tensor needs them.
+        bool parts=false, packs=false;
+        U32 wide=1;
+        for (std::size_t i=first; i<end; ++i) {
+            auto &v=g.values[g.nodes[i].out];
+            packs|=v.home.pack>1;
+            wide=std::max(wide,v.shape.width);
+            v.held=i+1<g.nodes.size() && v.last<int(end);
+            parts|=v.held || !wholeFits(g,g.nodes[i]);
+        }
+        if (parts) {
+            // The largest chunk that fits, within 8 MiB like a tile, then chunks of one
+            // size, a multiple of 16, or of 8 for packs of rows.
+            const U64 rows=stepRows(g.values[g.nodes[first].out].shape);
+            U32 low=0, high=U32(std::min<U64>({rows,0xffff,nearRows(wide)}));
+            while (low<high) {
+                const U32 middle=(low+high+1)/2;
+                if (placeRun(g,run,middle).empty()) high=middle-1; else low=middle;
+            }
+            if (low>16) low&=~15u; else if (packs) low&=~7u;
+            if (low) {
+                const U64 parts=(rows+low-1)/low;
+                run.rows=U32(std::min<U64>(low,alignUp((rows+parts-1)/parts,16)));
+            }
+        }
+        if (!run.rows) {
+            for (std::size_t i=run.first; i<run.end; ++i) {
+                g.values[g.nodes[i].out].held=false;
+                runs.push_back({i,i+1});
+            }
+        } else runs.push_back(run);
+        first=run.end;
+    }
+    return runs;
+}
+// Places the results that pass through DRAM, one scratch range for all of them.
+// A range serves again after the run of its last reader; run-time kernels keep
+// theirs.
+U64 placeScratch(StepGraph &g, const std::vector<StepRun> &runs, U32 output) {
+    std::vector<std::size_t> run(g.nodes.size());
+    for (std::size_t i=0; i<runs.size(); ++i)
+        for (std::size_t n=runs[i].first; n<runs[i].end; ++n) run[n]=i;
+    struct Range { U64 from, to; std::size_t first, last; };
+    std::vector<Range> used;
+    U64 total=0;
+    for (std::size_t n=0; n<g.nodes.size(); ++n) {
+        auto &v=g.values[g.nodes[n].out];
+        if (n+1==g.nodes.size()) v.home.slot=output;
+        if (v.held || n+1==g.nodes.size()) continue;
+        Range own{0,0,run[n],run[v.last]};
+        for (const auto &reader : g.nodes)
+            if (reader.kind==StepNode::Kind::Matmul && (reader.x==g.nodes[n].out || reader.rest==g.nodes[n].out))
+                own.first=0, own.last=runs.size();
+        for (bool moved=true; moved;) {
+            moved=false;
+            for (const auto &r : used)
+                if (own.from<r.to && r.from<own.from+v.bytes && own.first<=r.last && r.first<=own.last) {
+                    own.from=r.to; moved=true;
+                }
+        }
+        own.to=own.from+v.bytes;
+        v.home.slot=kStepScratch; v.home.offset=U32(own.from);
+        used.push_back(own);
+        total=std::max(total,own.to);
+    }
+    return total;
+}
+std::string buildSteps(Generation gen, bool packs, const std::vector<StepShape> &inputs,
+                       const std::vector<StepOperation> &operations, h13::Program *out) {
+    if (gen!=Generation::H17) return "transformer steps are encoded for H17 only";
+    // The Linux driver has slots for four surfaces and the kernel section.
+    if (inputs.empty() || inputs.size()>3) return "a step program has one to three inputs";
+    if (operations.empty()) return "a step program needs an operation";
+    if (operations.size()>kStepTasks) return "the program needs more than 255 tasks";
+    std::vector<bool> read(inputs.size()+operations.size(),false);
+    for (std::size_t i=0; i<operations.size(); ++i) {
+        const auto &op=operations[i];
+        if (op.x<0) return "a step needs a runtime first operand";
+        if (op.y>=0 && op.kind!=StepOperation::Kind::Matmul &&
+            op.kind!=StepOperation::Kind::Elementwise)
+            return "a unary step cannot read a second runtime operand";
+        const auto &c=op.constantShape;
+        if (out && c.width && (!op.constant || op.constantBytes!=2*stepRows(c)*c.width))
+            return "a step constant needs its full fp16 data";
+        for (int v : {op.x,op.y}) if (v>=0) {
+            if (std::size_t(v)>=inputs.size()+i) return "a step reads the result of a later step";
+            read[v]=true;
+        }
+    }
+    for (std::size_t i=0; i<read.size(); ++i) if (read[i]!=(i+1<read.size()))
+        return "every input and every result but the last must feed a step";
+    const U32 output=kStepInput+U32(inputs.size()), kernels=output+1;
+    StepGraph lowered;
+    if (auto why=lowerSteps(lowered,kernels,packs,inputs,operations); !why.empty()) return why;
+    for (const bool load : {true,false}) for (const bool chunks : {true,false}) {
+        StepGraph g=lowered;
+        const auto runs=stepRuns(g,chunks);
+        const U64 scratch=placeScratch(g,runs,output);
+        // Whole tensors need a row of every channel in the L2.
+        U64 count=0;
+        for (const auto &run : runs) {
+            const auto &n=g.nodes[run.first];
+            if (n.kind==StepNode::Kind::Matmul) count+=matmulTasks(matmulPlan(g,n,load));
+            else if (n.kind==StepNode::Kind::Turn) count+=(g.values[n.x].shape.height+127)/128;
+            else if (n.kind==StepNode::Kind::Pack && !run.rows)
+                count+=(g.values[n.out].shape.height+kPackRows-1)/kPackRows;
+            else if (!run.rows && !wholeFits(g,n)) return "one row of every channel exceeds the 2 MiB L2";
+            else count+=runTasks(g,run);
+        }
+        if (count>kStepTasks) continue;
+        StepChain chain;
+        chain.kernels=kernels;
+        for (const auto &run : runs) {
+            const auto &n=g.nodes[run.first];
+            if (n.kind==StepNode::Kind::Matmul) emitMatmul(chain,g,n,matmulPlan(g,n,load));
+            else if (n.kind==StepNode::Kind::Turn) emitTurn(chain,g,n);
+            else if (n.kind==StepNode::Kind::Pack && !run.rows) emitPack(chain,g,n);
+            else emitRun(chain,g,run);
+        }
+        return finishSteps(gen,chain,g,inputs.size(),scratch,out);
+    }
+    return "the program needs more than 255 tasks";
+}
+// Packs are a copy of the left operand. A program near the limits of the driver
+// may only have room for single rows.
+std::string buildSteps(Generation gen, const std::vector<StepShape> &inputs,
+                       const std::vector<StepOperation> &operations, h13::Program *out) {
+    std::string why;
+    for (const bool packs : {true,false}) {
+        if (why=buildSteps(gen,packs,inputs,operations,out); why.empty()) break;
+    }
+    return why;
 }
 }
-std::string rmsNormRefusal(Generation gen, h13::ElementwiseShape s, std::uint16_t epsilon,
-                           std::size_t gammaBytes) {
+std::string stepsRefusal(Generation gen, const std::vector<h13::ElementwiseShape> &inputs,
+                         const std::vector<StepOperation> &operations) {
+    return buildSteps(gen,inputs,operations,nullptr);
+}
+h13::Program encodeSteps(Generation gen, const std::vector<h13::ElementwiseShape> &inputs,
+                         const std::vector<StepOperation> &operations) {
     h13::Program p;
-    return buildRmsNorm(gen,s,epsilon,nullptr,gammaBytes,p);
-}
-h13::Program encodeRmsNorm(Generation gen, h13::ElementwiseShape s, std::uint16_t epsilon,
-                           const std::uint8_t *gamma, std::size_t gammaBytes) {
-    h13::Program p;
-    if (auto why=buildRmsNorm(gen,s,epsilon,gamma,gammaBytes,p); !why.empty())
+    if (auto why=buildSteps(gen,inputs,operations,&p); !why.empty())
         throw std::invalid_argument(why);
-    return p;
-}
-std::string activationRefusal(Generation gen, Activation a, h13::ElementwiseShape s) {
-    h13::Program p;
-    return buildActivation(gen,a,s,p);
-}
-h13::Program encodeActivation(Generation gen, Activation a, h13::ElementwiseShape s) {
-    h13::Program p;
-    if (auto why=buildActivation(gen,a,s,p); !why.empty()) throw std::invalid_argument(why);
-    return p;
-}
-std::string peBroadcastRefusal(Generation gen, h13::ElementwiseShape x, h13::ElementwiseShape y) {
-    h13::Program p;
-    return buildPeBroadcast(gen,PeBinaryOp::Add,x,y,p);
-}
-h13::Program encodePeBroadcast(Generation gen, PeBinaryOp op, h13::ElementwiseShape x,
-                               h13::ElementwiseShape y) {
-    h13::Program p;
-    if (auto why=buildPeBroadcast(gen,op,x,y,p); !why.empty()) throw std::invalid_argument(why);
     return p;
 }
 }

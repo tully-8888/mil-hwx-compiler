@@ -103,10 +103,11 @@ def check_refusals(root):
         "conv_k1_c256_o512": mint_oracles.convolution(
             1, 256, 512, 1, False)["mil"],
     }
-    # H17 lowers a same-shape runtime add outside the templates to the
-    # formula PE task, so that neighbour is only refused on H18.
+    # H17 lowers elementwise ops outside the templates to formula PE tasks, so
+    # these neighbours are only refused on H18.
     if TARGET == "H17":
         del cases["binary_add_1x65x1x1"]
+        del cases["binary_mul_c64_scalar_quarter"]
     for name, mil in cases.items():
         result, output = compile_mil(mil, root, f"refuse-{name}")
         assert result.returncode != 0, f"{name} compiled outside the envelope"
