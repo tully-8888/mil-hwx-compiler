@@ -26,6 +26,14 @@ One entry per day the compiler changes. Newest first. Releases are tagged on Git
   input name the task read the output surface and addressed its result to an
   input, which the driver maps read-only: on an M5 Pro, `add(x, y) -> y0`
   returned zeros with a success code.
+- H17: emit `rms_norm` over the last axis, bare or with a `gamma` weight,
+  `silu`, `gelu` in its three modes, and `add`, `sub`, `mul`, `maximum` and
+  `minimum` of two runtime fp16 `[1, C, H, W]` tensors of any width with C, H
+  and W broadcast. Each is one program of one to three tasks. Registers follow
+  from the shape and the tables are computed. Shapes over the Linux driver's
+  256 MiB per segment or 512 MiB per program are refused by name. On an M5 Pro,
+  525 programs ran bit-identical across runs; the measured errors are in
+  [h17-transformer-ops.md](docs/ane/h17-transformer-ops.md).
 - H16G: open the three-program fused-attention-chain qualification gate after
   task t-6549 passed H=6 and H=8 on J616s at relative L2 7.50e-4 and
   7.49e-4 with zero DART faults. The QK, softmax, and PV program bytes are

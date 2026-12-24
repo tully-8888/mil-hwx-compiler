@@ -4098,4 +4098,373 @@ TransformerAttentionProgram encodeFusedAttention(
     out.programFormatCode=heads==6?791:heads==8?1054:132*heads-1;
     out.revealed=headDimension==64&&(heads==6||heads==8);return out;
 }
+// H17 transformer steps on fp16 [1, C, H, W] surfaces: whole-tensor tasks that
+// hand fp16 surfaces over in DRAM scratch (BAR 3).
+//   rms_norm:    s = 1/sqrt(mean square(W)+epsilon), x*s, then *gamma
+//   silu, gelu:  a table of x (NE), the gate made from it (NE or PE), x*gate
+//   elementwise: one two-source PE task; a source repeats along the axes it
+//                does not have
+// gamma stays in the kernel section (BAR 8). The PE staging, repeat flags,
+// reduction, bias and post-operation fields, the NE table task, the table
+// layout and the dependency words follow aurora-silicon/vane 3176eeb
+// (Vane/Pe.lean, Vane/Pool.lean, Vane/Lut.lean, Vane/Register.lean,
+// Vane/Backend/SyncAndEmit.lean):
+//   MIT License, Copyright (c) 2026 Bartosz Nitka
+namespace {
+using StepShape = h13::ElementwiseShape;
+constexpr U64 kStepL2 = 0x200000, kStepPage = 0x4000;
+constexpr U32 kStepScratch = 3, kStepInput = 6, kStepKernel = 8, kStepTable = 128;
+// A fp16 surface at an offset in a BAR slot, and the task that writes it.
+struct StepSurface { StepShape shape; U32 slot=kStepInput, offset=0; int writer=-1; };
+struct StepChain {
+    std::vector<Task> tasks;
+    U64 scratch=0;
+    U32 waits=0;  // 0x4104 waits for the engines used so far: NE bit 5, PE bit 22
+};
+U32 stepRow(U32 width) { return U32(alignUp(2*U64(width),64)); }
+// A surface in pages. Its tasks may be wider than it is, and the Linux driver
+// bounds the last row at 2 * width bytes of the task, so it reserves that.
+U64 stepBytes(StepShape s, U32 width) {
+    return alignUp((U64(s.channels)*s.height-1)*stepRow(s.width)+stepRow(width),kStepPage);
+}
+// Scratch for the result of the next task.
+StepSurface stepScratch(StepChain &chain, StepShape s, U32 width) {
+    const StepSurface out{s,kStepScratch,U32(chain.scratch),int(chain.tasks.size())};
+    chain.scratch+=stepBytes(s,width);
+    return out;
+}
+// Adds a task that lacks its ports, DMA words, header, output stage and BAR
+// records. An NE task names the offset of its table in the kernel section. A
+// result outside the scratch is the program's: the last task.
+void addStep(StepChain &chain, Task t, const StepSurface &x, const StepSurface *y,
+             const StepSurface &out, int table=-1) {
+    const U32 id=U32(chain.tasks.size());
+    const bool last=out.slot!=kStepScratch, ne=table>=0;
+    auto &r=t.registers;
+    t.header={id,0,(id ? 0u : 0x68u) | (last ? 0x04000000u : 0u),0,
+              !id ? kDispatchLimitFirst : last ? kDispatchLimitFinal : kDispatchLimitMiddleH17,
+              0,0,0,(ne ? 0x10000u : 0u) | (last ? 9u : 1u)};
+    r[0x4104]=id ? 0x142 | chain.waits : 0x500172;
+    if (y) r[0x4108]=r[0x4104]; else if (!id) r[0x4108]=0x500130;
+    r[0x4148]=id ? 0x14a : 0x50017a;
+    chain.waits|=ne ? 1u<<5 : 1u<<22;
+    const auto strides=[&](U32 address, StepShape s) {
+        if (s.height>1) r[address]=stepRow(s.width);
+        if (s.channels>1) r[address+4]=s.height*stepRow(s.width);
+    };
+    r[0x4d08]=0xce; r[0x4d68]=0x1002031; strides(0x4d18,x.shape);
+    if (y) { r[0x4d0c]=0xce; r[0x4d6c]=0x1002031; strides(0x4d30,y->shape); }
+    r[0x5138]=0x1302031; strides(0x5110,out.shape);
+    if (ne) {
+        r[0x5500]=(id+1)<<16 | (last ? 0x2c0 : 0x240);
+        r[0x5610]=id<<16 | 0x21; r[0x5614]=kStepTable;  // fetches the table
+    } else if (last) r[0x5500]=0x80;
+    if (last) {
+        r[0x5900]=0x12; r[0x5904]=0xa000a0; r[0x5908]=id<<16 | 0xe0;
+        r[0x5918]=0; r[0x5928]=0x7f0000; r[0x592c]=0x20010701;
+    }
+    packPlainGreedy(t);
+    const auto base=[&](U32 address, U32 slot, U32 offset, bool relocated=false) {
+        if (relocated) t.kernelRelocation=t.bytes.size()+4;
+        r[address]=offset; r[address+4]=0;
+        record(t,{address,address+4},taskBar(slot));
+    };
+    const auto wait=[&](U32 address, int writer) {
+        r[address]=id<<16 | 0x21;
+        // Kind 1 of the wait for a scratch writer also covers batches.
+        if (writer>=0) r[address]|=1u<<28 | std::min<U32>(15,id-1-U32(writer))<<24;
+        record(t,{address},taskBar(4));
+    };
+    if (ne) base(0x5618,kStepKernel,U32(table),true);
+    base(0x4d10,x.slot,x.offset);
+    if (y) base(0x4d28,y->slot,y->offset,y->slot==kStepKernel);
+    base(0x5108,out.slot,out.offset);
+    wait(0x4d00,x.writer);
+    if (y) wait(0x4d04,y->writer);
+    r[0x5100]=(last ? 0x1000021u : 0x10000e1u) | id<<16;
+    record(t,{0x5100},taskBar(4));
+    if (t.bytes.size()/4>0x7ff) throw std::logic_error("transformer step exceeds TaskSize");
+    t.header[0]=U32(t.bytes.size()/4)<<16 | id;
+    store(t.bytes,0,t.header[0]);
+    chain.tasks.push_back(std::move(t));
+}
+// The size of a task and the L2 rows of a source: from, row, channels rows.
+void stepSize(Task &t, StepShape s, U32 tile) {
+    auto &r=t.registers;
+    r[0x0004]=s.width; r[0x0008]=s.height; r[0x000c]=s.channels;
+    r[0x0014]=s.width; r[0x0018]=s.height; r[0x001c]=s.channels;
+    r[0x0024]=1; r[0x0034]=tile;
+}
+void stepStaging(Task &t, U32 address, U32 from, U32 row, U32 channels) {
+    auto &r=t.registers;
+    r[address]=from; r[address+4]=row;
+    r[address+8]=r[address+12]=r[address+16]=channels*row;
+}
+// The channels of a reduction over W. The rows of the tensor are contiguous,
+// so they count as channels, at most 384, times a batch, whatever C and H are.
+U32 rowChannels(U64 rows) {
+    U32 n=U32(std::min<U64>(rows,kMaxMultiPassPeReduceChannels));
+    while (rows%n) --n;
+    return n;
+}
+// 1/sqrt(mean square(W)+epsilon) of every row.
+void rootMeanSquareStep(StepChain &chain, float epsilon, const StepSurface &x,
+                        const StepSurface &out) {
+    const U32 width=x.shape.width, rows=x.shape.channels*x.shape.height;
+    const U32 n=rowChannels(rows), batch=rows/n;
+    const U32 row=2*std::min<U32>(U32(alignUp(width,8)),512);
+    Task t;
+    auto &r=t.registers;
+    stepSize(t,{n,1,width},1);
+    r[0x0010]=1; r[0x0020]=1; r[0x0024]=batch;
+    r[0x003c]=0x50; r[0x0044]=9; r[0x004c]=0;
+    stepStaging(t,0x4110,0,row,n);
+    r[0x414c]=align64(n*row);
+    r[0x4500]=0x2010;  // square, sum, reciprocal root
+    r[0x450c]=floatBits(epsilon); r[0x4514]=floatBits(float(1.0/width));
+    if (batch>1) { r[0x4d24]=n*stepRow(width); r[0x511c]=n*64; }
+    StepSurface from=x, to=out;
+    from.shape={n,1,width}; to.shape={n,1,1};
+    addStep(chain,std::move(t),from,nullptr,to);
+}
+// L2 of one PE tile: the sources, then the ring of the direct result.
+struct StepTile { U32 k=0, height=0, row1=0, row2=0, source2=0, result=0; };
+// The widest strip (512 columns, 256 with two sources) that holds a row of
+// every channel, then the tallest tile. Height 0: nothing fits.
+StepTile stepTile(StepShape x, const StepShape *y, StepShape out) {
+    for (U32 k=y ? 8 : 9; k>=5; --k) for (U32 height=out.height; height; --height) {
+        const auto row=[&](StepShape s) {
+            // A source that repeats over H is fetched once: when several tiles
+            // read it, the L2 holds all of its columns.
+            const bool whole=s.height<out.height && height<out.height;
+            const U64 columns=alignUp(s.width,8);
+            return 2*(whole ? columns : std::min<U64>(columns,U64(1)<<k));
+        };
+        const auto bytes=[&](StepShape s) {
+            return alignUp((s.height>1 ? height : 1)*s.channels*row(s),64);
+        };
+        const U64 source2=bytes(x), result=source2+(y ? bytes(*y) : 0);
+        const U64 ring=std::max<U64>(2048,std::min<U32>(out.channels,4)*row(out)*height);
+        if (result+alignUp(ring,64)<=kStepL2)
+            return {k,height,U32(row(x)),y ? U32(row(*y)) : 0,U32(source2),U32(result)};
+    }
+    return {};
+}
+// out = x op y, or x + bias.
+void peStep(StepChain &chain, U32 op, float bias, const StepSurface &x,
+            const StepSurface *y, const StepSurface &out) {
+    const auto s=out.shape;
+    const auto g=stepTile(x.shape,y ? &y->shape : nullptr,s);
+    if (!g.height) throw std::logic_error("PE step has no L2 tile");
+    Task t;
+    auto &r=t.registers;
+    stepSize(t,s,g.height);
+    r[0x003c]=y ? 0x30 : 0x20;
+    r[0x0044]=std::min((y ? 8 : 9)-g.k,ceilLog2(g.height))<<4 | g.k; r[0x004c]=0;
+    // A source repeats over W (bit 0), H (1) or C (3); source 2 from bit 4.
+    const auto repeats=[&](StepShape v) {
+        return (v.width<s.width ? 1u : 0u) | (v.height<s.height ? 2u : 0u) |
+            (v.channels<s.channels ? 8u : 0u);
+    };
+    if (y) r[0x0048]=repeats(x.shape) | repeats(y->shape)<<4;
+    stepStaging(t,0x4110,0,g.row1,x.shape.channels);
+    if (y) stepStaging(t,0x4124,g.source2,g.row2,y->shape.channels);
+    r[0x414c]=g.result;
+    if (y) r[0x4500]=op; else r[0x4504]=floatBits(bias);
+    addStep(chain,std::move(t),x,y,out);
+}
+// L2 rows of one NE table tile of 128 columns: x, then a 512-byte result ring.
+U32 tableRow(U32 width) { return 2*std::min<U32>(U32(alignUp(width,8)),128); }
+U32 tableTile(StepShape s) {
+    return U32(std::min<U64>(s.height,(kStepL2-512)/(U64(s.channels)*tableRow(s.width))));
+}
+// out = f(scale * (x + shift)), f from the table at an offset in the kernel section.
+void tableStep(StepChain &chain, int table, double shift, double scale, const StepSurface &x,
+               const StepSurface &out) {
+    const auto s=x.shape;
+    const U32 row=tableRow(s.width), tile=tableTile(s);
+    Task t;
+    auto &r=t.registers;
+    stepSize(t,s,tile);
+    r[0x0030]=0x14000; r[0x003c]=0; r[0x0040]=0; r[0x004c]=0x200000;
+    stepStaging(t,0x4110,0,row,s.channels);
+    r[0x414c]=align64(tile*s.channels*row);
+    r[0x4900]=0x10082;
+    r[0x4904]=0x103c08 | (shift ? 0u : 1u<<2) | 1u<<17;  // no input shift, table activation
+    if (shift) { r[0x0050]=1; r[0x490c]=halfBits(shift); }
+    r[0x4910]=halfBits(scale);
+    addStep(chain,std::move(t),x,nullptr,out,table);
+}
+// The gate of an activation y = x * gate. silu is 1/(1+exp(-x)), the sigmoid
+// gelu the same of 1.702 * x, from the tables of exp and 1/u. The others are 1/2
+// plus an odd function f: erf(x/sqrt(2))/2, or tanh(sqrt(2/pi)*(x+0.044715*x^3))/2.
+bool exponentialGate(Activation a) {
+    return a==Activation::Silu || a==Activation::GeluSigmoid;
+}
+// An NE activation table: the input range, the results outside it, 33
+// samples, the slope and intercept of both tails, the step and the mode.
+void addTable(std::vector<std::uint8_t> &tables, const std::array<double,41> &v,
+              std::uint16_t step, std::uint16_t mode) {
+    std::array<std::uint16_t,kStepTable/2> words{};
+    for (std::size_t i=0; i<v.size(); ++i) words[i]=halfBits(v[i]);
+    words[41]=step; words[42]=mode;
+    for (std::uint16_t w : words) {
+        tables.push_back(std::uint8_t(w));
+        tables.push_back(std::uint8_t(w>>8));
+    }
+}
+std::vector<std::uint8_t> gateTables(Activation a) {
+    std::vector<std::uint8_t> tables;
+    std::array<double,41> v{};
+    if (exponentialGate(a)) {
+        // 2^u from the samples 2^(i/32), then 1/u from the samples 32/i.
+        v[0]=-24; v[1]=16; v[3]=HUGE_VAL;
+        for (int i=0; i<33; ++i) v[4+i]=std::exp2(i/32.0);
+        addTable(tables,v,5,0x0a);
+        v={-HUGE_VAL,HUGE_VAL};
+        for (int i=1; i<33; ++i) v[4+i]=32.0/i;
+        addTable(tables,v,5,0x67);
+        return tables;
+    }
+    // f from the samples f(i/8), odd.
+    v[0]=-4; v[1]=4; v[2]=v[38]=-0.5; v[3]=v[40]=0.5;
+    for (int i=0; i<33; ++i) {
+        const double x=i/8.0;
+        v[4+i]=(a==Activation::Gelu ? std::erf(x*std::sqrt(0.5))
+            : std::tanh(std::sqrt(2/std::acos(-1.0))*(x+0.044715*x*x*x)))/2;
+    }
+    addTable(tables,v,3,0x60);
+    return tables;
+}
+std::string stepRefusal(Generation gen, StepShape s) {
+    if (gen!=Generation::H17) return "transformer steps are encoded for H17 only";
+    if (!s.channels || !s.height || !s.width ||
+        s.channels>0xffff || s.height>0xffff || s.width>0xffff)
+        return "C, H and W must be 1..65535";
+    return {};
+}
+const char *const kStepL2Refusal="one row of every channel exceeds the 2 MiB L2";
+// The program of a chain; `wide` is the width of the tasks on its surfaces.
+// Not empty when the Linux driver does not load it: it takes 256 MiB per
+// segment and 512 MiB in all, with the task text and a page after it.
+std::string finishSteps(Generation gen, const StepChain &chain, U32 wide,
+                        std::initializer_list<StepShape> inputs, StepShape output,
+                        std::vector<std::uint8_t> constants, h13::Program &p) {
+    const auto tensor=[&](StepShape v, U32 index) {
+        const U64 row=stepRow(v.width), plane=row*v.height;
+        return h13::TensorLayout{index,{1,v.channels,v.height,v.width,plane,row},
+                                 stepBytes(v,wide)};
+    };
+    for (const auto &v : inputs) p.inputs.push_back(tensor(v,5+U32(p.inputs.size())));
+    p.output=tensor(output,4);
+    p.task=streamPrologue(gen);
+    for (const auto &t : chain.tasks) {
+        p.task.resize((p.task.size()+15)&~std::size_t(15),0);
+        if (t.kernelRelocation) p.kernelRelocations.push_back(p.task.size()+t.kernelRelocation);
+        p.task.insert(p.task.end(),t.bytes.begin(),t.bytes.end());
+    }
+    p.firstTaskBytes=p.task.size(); p.taskCount=U32(chain.tasks.size());
+    p.constantOffsetBytes=(p.task.size()+63)&~std::size_t(63);
+    p.constants=std::move(constants);
+    p.constants.resize((p.constants.size()+63)&~std::size_t(63),0);
+    p.scratchAllocationBytes=chain.scratch;
+    p.formulaBuilt=true;
+    U64 load=alignUp(p.task.size(),kStepPage)+kStepPage+alignUp(p.constants.size(),kStepPage);
+    U64 largest=0;
+    const auto count=[&](U64 bytes) { load+=bytes; largest=std::max(largest,bytes); };
+    for (const auto &v : p.inputs) count(v.allocationBytes);
+    count(p.output.allocationBytes); count(chain.scratch);
+    if (load>0x20000000) return "the program exceeds the 512 MiB the Linux driver loads";
+    if (largest>0x10000000)
+        return "a surface or the scratch exceeds the 256 MiB segment limit of the Linux driver";
+    return {};
+}
+std::string buildRmsNorm(Generation gen, StepShape s, std::uint16_t epsilon,
+                         const std::uint8_t *gamma, std::size_t gammaBytes, h13::Program &p) {
+    if (auto why=stepRefusal(gen,s); !why.empty()) return why;
+    if (!finiteHalf(epsilon) || !(halfValue(epsilon)>0))
+        return "epsilon must be a positive finite fp16 value";
+    if (gammaBytes && gammaBytes!=2*std::size_t(s.width)) return "gamma must hold W fp16 values";
+    const U64 rows=U64(s.channels)*s.height;
+    if (rows/rowChannels(rows)>0xffff)
+        return "C * H rows do not split into 65535 batches of up to 384";
+    const StepSurface input{s}, output{s,kStepInput+1};
+    const StepShape perRow{s.channels,s.height,1}, perColumn{1,1,s.width};
+    if (!stepTile(s,&perRow,s).height || !stepTile(s,&perColumn,s).height) return kStepL2Refusal;
+    StepChain chain;
+    const auto scale=stepScratch(chain,perRow,s.width);
+    rootMeanSquareStep(chain,float(halfValue(epsilon)),input,scale);
+    // |x*s| is at most sqrt(W), so gamma comes last and nothing overflows early.
+    const auto scaled=gammaBytes ? stepScratch(chain,s,s.width) : output;
+    peStep(chain,U32(PeBinaryOp::Mul),0,input,&scale,scaled);
+    std::vector<std::uint8_t> constants(gammaBytes);
+    if (gammaBytes) {
+        const StepSurface weight{perColumn,kStepKernel};
+        peStep(chain,U32(PeBinaryOp::Mul),0,scaled,&weight,output);
+        if (gamma) constants.assign(gamma,gamma+gammaBytes);
+    }
+    return finishSteps(gen,chain,s.width,{s},s,std::move(constants),p);
+}
+std::string buildActivation(Generation gen, Activation a, StepShape s, h13::Program &p) {
+    if (auto why=stepRefusal(gen,s); !why.empty()) return why;
+    if (!tableTile(s) || !stepTile(s,nullptr,s).height || !stepTile(s,&s,s).height)
+        return kStepL2Refusal;
+    const StepSurface input{s}, output{s,kStepInput+1};
+    const bool exponential=exponentialGate(a);
+    StepChain chain;
+    const auto table=stepScratch(chain,s,s.width);
+    tableStep(chain,0,0,!exponential ? 1 : (a==Activation::Silu ? -1 : -1.702)/std::log(2.0),
+              input,table);
+    const auto gate=stepScratch(chain,s,s.width);
+    if (exponential) tableStep(chain,kStepTable,1,1,table,gate);
+    else peStep(chain,0,0.5f,table,nullptr,gate);
+    peStep(chain,U32(PeBinaryOp::Mul),0,input,&gate,output);
+    return finishSteps(gen,chain,s.width,{s},s,gateTables(a),p);
+}
+std::string buildPeBroadcast(Generation gen, PeBinaryOp op, StepShape x, StepShape y,
+                             h13::Program &p) {
+    for (const auto &s : {x,y}) if (auto why=stepRefusal(gen,s); !why.empty()) return why;
+    const auto fit=[](U32 a, U32 b) { return a==b || a==1 || b==1; };
+    if (!fit(x.channels,y.channels) || !fit(x.height,y.height) || !fit(x.width,y.width))
+        return "the operands need the same C, H and W or 1";
+    const StepShape s{std::max(x.channels,y.channels),std::max(x.height,y.height),
+                      std::max(x.width,y.width)};
+    if (!stepTile(x,&y,s).height) return kStepL2Refusal;
+    const StepSurface source1{x}, source2{y,kStepInput+1}, output{s,kStepInput+2};
+    StepChain chain;
+    peStep(chain,U32(op),0,source1,&source2,output);
+    return finishSteps(gen,chain,s.width,{x,y},s,{},p);
+}
+}
+std::string rmsNormRefusal(Generation gen, h13::ElementwiseShape s, std::uint16_t epsilon,
+                           std::size_t gammaBytes) {
+    h13::Program p;
+    return buildRmsNorm(gen,s,epsilon,nullptr,gammaBytes,p);
+}
+h13::Program encodeRmsNorm(Generation gen, h13::ElementwiseShape s, std::uint16_t epsilon,
+                           const std::uint8_t *gamma, std::size_t gammaBytes) {
+    h13::Program p;
+    if (auto why=buildRmsNorm(gen,s,epsilon,gamma,gammaBytes,p); !why.empty())
+        throw std::invalid_argument(why);
+    return p;
+}
+std::string activationRefusal(Generation gen, Activation a, h13::ElementwiseShape s) {
+    h13::Program p;
+    return buildActivation(gen,a,s,p);
+}
+h13::Program encodeActivation(Generation gen, Activation a, h13::ElementwiseShape s) {
+    h13::Program p;
+    if (auto why=buildActivation(gen,a,s,p); !why.empty()) throw std::invalid_argument(why);
+    return p;
+}
+std::string peBroadcastRefusal(Generation gen, h13::ElementwiseShape x, h13::ElementwiseShape y) {
+    h13::Program p;
+    return buildPeBroadcast(gen,PeBinaryOp::Add,x,y,p);
+}
+h13::Program encodePeBroadcast(Generation gen, PeBinaryOp op, h13::ElementwiseShape x,
+                               h13::ElementwiseShape y) {
+    h13::Program p;
+    if (auto why=buildPeBroadcast(gen,op,x,y,p); !why.empty()) throw std::invalid_argument(why);
+    return p;
+}
 }

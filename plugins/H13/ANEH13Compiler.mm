@@ -9,6 +9,7 @@
 #include "H13Program.h"
 #include "H16ConvProgram.h"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1222,18 +1223,23 @@ static BOOL constantValue(ANEGraphValue *value) {
     return [value.producer.operationName isEqualToString:@"const"];
 }
 
+/// The operation code of a two-source PE elementwise op.
+static BOOL peBinaryCode(NSString *name, ane::h16::PeBinaryOp *op) {
+    if ([name isEqualToString:@"add"]) *op = ane::h16::PeBinaryOp::Add;
+    else if ([name isEqualToString:@"sub"]) *op = ane::h16::PeBinaryOp::Sub;
+    else if ([name isEqualToString:@"mul"]) *op = ane::h16::PeBinaryOp::Mul;
+    else if ([name isEqualToString:@"maximum"]) *op = ane::h16::PeBinaryOp::Max;
+    else if ([name isEqualToString:@"minimum"]) *op = ane::h16::PeBinaryOp::Min;
+    else return NO;
+    return YES;
+}
+
 /// H17 two-source Planar Engine elementwise op: two runtime fp16 rank-4
 /// operands of the result's own shape, inside the formula envelope.
 static BOOL peBinaryPlan(ANEGraphOperation *operation, ane::h16::PeBinaryOp *op,
                          ane::h13::ElementwiseShape *shape) {
-    NSString *name = operation.operationName;
     ane::h16::PeBinaryOp code;
-    if ([name isEqualToString:@"add"]) code = ane::h16::PeBinaryOp::Add;
-    else if ([name isEqualToString:@"sub"]) code = ane::h16::PeBinaryOp::Sub;
-    else if ([name isEqualToString:@"mul"]) code = ane::h16::PeBinaryOp::Mul;
-    else if ([name isEqualToString:@"maximum"]) code = ane::h16::PeBinaryOp::Max;
-    else if ([name isEqualToString:@"minimum"]) code = ane::h16::PeBinaryOp::Min;
-    else return NO;
+    if (!peBinaryCode(operation.operationName, &code)) return NO;
     ANEGraphValue *x = operation.operands[@"x"].value;
     ANEGraphValue *y = operation.operands[@"y"].value;
     ane::h13::ElementwiseShape a{}, b{}, out{};
@@ -2510,6 +2516,114 @@ static ANEGraphOperation *convPostOperation(
         attributes:conv.attributes range:conv.range];
 }
 
+/// An epsilon constant or literal, rounded to its own type (fp16 or fp32) and
+/// then to fp16. NO when a nonzero value becomes zero, in fp16 or as a double.
+static BOOL stepEpsilon(ANEGraphArgument *argument, uint16_t *bits) {
+    BOOL single = NO;
+    if (argument.kind == ANEGraphArgumentKindValue) {
+        ANEGraphValue *value = argument.value;
+        if (!value || !constantValue(value) ||
+            value.type.kind != ANEValueTypeKindScalar ||
+            (value.type.elementType != ANEElementTypeFP16 &&
+             value.type.elementType != ANEElementTypeFP32)) return NO;
+        single = value.type.elementType == ANEElementTypeFP32;
+        argument = value.producer.attributes[@"val"];
+    }
+    if (argument.kind == ANEGraphArgumentKindCall && argument.callArguments.count == 1 &&
+        ([argument.calleeName isEqualToString:@"fp16"] ||
+         [argument.calleeName isEqualToString:@"fp32"])) {
+        single = single || [argument.calleeName isEqualToString:@"fp32"];
+        argument = argument.callArguments[0].value;
+    }
+    double value = 0.0;
+    errno = 0;
+    if (!numberLiteral(argument, &value) || value < 0.0 ||
+        (value == 0.0 && errno == ERANGE)) return NO;
+    *bits = fp16Bits(single ? static_cast<float>(value) : value);
+    return (*bits & 0x7c00u) != 0x7c00u && (*bits || value == 0.0);
+}
+
+/// A standalone H17 op of transformer steps: rms_norm (gamma nil without
+/// one), silu or gelu of x, or x op y where y is not nil.
+struct H17StepPlan {
+    ane::h13::ElementwiseShape x{}, y{};
+    ANEGraphValue *second = nil, *gamma = nil;
+    BOOL norm = NO;
+    uint16_t epsilon = 0;
+    ane::h16::Activation activation{};
+    ane::h16::PeBinaryOp op{};
+};
+
+/// NO with *why nil: another op. Every input is a runtime fp16 [1, C, H, W]
+/// tensor. rms_norm covers the last axis, with an optional constant gamma of
+/// W values.
+static BOOL stepPlan(ANEGraphOperation *operation, H17StepPlan *plan, NSString **why) {
+    if (why) *why = nil;
+    NSString *name = operation.operationName;
+    H17StepPlan p;
+    const BOOL binary = peBinaryCode(name, &p.op);
+    const BOOL silu = [name isEqualToString:@"silu"], gelu = [name isEqualToString:@"gelu"];
+    p.norm = [name isEqualToString:@"rms_norm"];
+    if (!binary && !silu && !gelu && !p.norm) return NO;
+    const auto refuse = [&](NSString *text) {
+        if (why) *why = [NSString stringWithFormat:@"H17 %@: %@", name, text];
+        return NO;
+    };
+    const auto runtime = [](ANEGraphValue *value, ane::h13::ElementwiseShape *shape) {
+        return value && !constantValue(value) && elementwiseShape(value, shape);
+    };
+    ANEGraphValue *x = operation.operands[@"x"].value;
+    ane::h13::ElementwiseShape out{};
+    if (operation.results.count != 1 || !runtime(x, &p.x) ||
+        !elementwiseShape(operation.results[0], &out))
+        return refuse(@"the input and the result must be runtime fp16 [1, C, H, W] tensors");
+    std::string refusal;
+    if (binary) {
+        p.second = operation.operands[@"y"].value;
+        if (operation.arguments.count != 2 || !runtime(p.second, &p.y))
+            return refuse(@"both operands must be runtime fp16 [1, C, H, W] tensors");
+        refusal = ane::h16::peBroadcastRefusal(ane::h16::Generation::H17, p.x, p.y);
+        if (refusal.empty() && (out.channels != std::max(p.x.channels, p.y.channels) ||
+                                out.height != std::max(p.x.height, p.y.height) ||
+                                out.width != std::max(p.x.width, p.y.width)))
+            return refuse(@"the result must have the shape both operands repeat to");
+    } else if (![x.type.shape isEqualToArray:operation.results[0].type.shape]) {
+        return refuse(@"the result must have the shape of x");
+    } else if (p.norm) {
+        long long axis = 0;
+        if (!int32Vector(operation.operands[@"axes"].value, 1, &axis) ||
+            (axis != -1 && axis != 3))
+            return refuse(@"axes must be the last axis (W)");
+        if (!stepEpsilon(operation.arguments[@"epsilon"], &p.epsilon))
+            return refuse(@"epsilon must be a constant in the fp16 range");
+        ANEGraphArgument *gamma = operation.arguments[@"gamma"];
+        if (operation.arguments.count != (gamma ? 4u : 3u))
+            return refuse(@"the arguments are x, axes, epsilon and an optional gamma");
+        p.gamma = gamma.value;
+        if (gamma && (!p.gamma || !constantValue(p.gamma) || !tensor(p.gamma, @[@(p.x.width)])))
+            return refuse(@"gamma must be a constant fp16 tensor of W values");
+        refusal = ane::h16::rmsNormRefusal(ane::h16::Generation::H17, p.x, p.epsilon,
+                                           gamma ? 2 * std::size_t(p.x.width) : 0);
+    } else {
+        NSString *mode = nil;
+        if (operation.arguments.count != (gelu ? 2u : 1u) ||
+            (gelu && !(mode = stringArgument(operation.arguments[@"mode"])) &&
+             !constantString(operation.operands[@"mode"].value, &mode)))
+            return refuse(gelu ? @"the arguments are x and a constant mode" : @"the argument is x");
+        if (silu) p.activation = ane::h16::Activation::Silu;
+        else if ([mode isEqualToString:@"EXACT"]) p.activation = ane::h16::Activation::Gelu;
+        else if ([mode isEqualToString:@"TANH_APPROXIMATION"])
+            p.activation = ane::h16::Activation::GeluTanh;
+        else if ([mode isEqualToString:@"SIGMOID_APPROXIMATION"])
+            p.activation = ane::h16::Activation::GeluSigmoid;
+        else return refuse(@"the mode must be EXACT, TANH_APPROXIMATION or SIGMOID_APPROXIMATION");
+        refusal = ane::h16::activationRefusal(ane::h16::Generation::H17, p.activation, p.x);
+    }
+    if (!refusal.empty()) return refuse([NSString stringWithUTF8String:refusal.c_str()]);
+    if (plan) *plan = p;
+    return YES;
+}
+
 static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                            ANEDiagnosticEngine *diagnostics, BOOL preferNative,
                            NSDictionary<NSString *, NSData *> *synthesizedConstants,
@@ -2541,6 +2655,24 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
         layer.pe.shape = peShape;
         gConvLayers.push_back(layer);
         *inputsOut = @[x, y];
+        *constantInputOut = nil;
+        *constantDataOut = nil;
+        *manifestOperationOut = name;
+        return YES;
+    }
+    H17StepPlan step;
+    if (gConvGeneration == 17 && stepPlan(operation, &step, nullptr)) {
+        NSData *gamma = nil;
+        if (step.gamma &&
+            !(gamma = perChannelConstantData(step.gamma, step.x.width, modelRoot, diagnostics,
+                                             resolvedConstants))) return NO;
+        program = step.second
+            ? ane::h16::encodePeBroadcast(convGeneration(), step.op, step.x, step.y)
+            : step.norm
+            ? ane::h16::encodeRmsNorm(convGeneration(), step.x, step.epsilon,
+                static_cast<const std::uint8_t *>(gamma.bytes), gamma.length)
+            : ane::h16::encodeActivation(convGeneration(), step.activation, step.x);
+        *inputsOut = step.second ? @[x, y] : @[x];
         *constantInputOut = nil;
         *constantDataOut = nil;
         *manifestOperationOut = name;
@@ -3724,6 +3856,10 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                        peBinaryPlan(candidate, nullptr, nullptr)) {
                 // A standalone two-source PE op (add, sub, mul, maximum,
                 // minimum), or the residual tail of a linked chain.
+            } else if (NSString *stepWhy = nil; gConvGeneration == 17 &&
+                       sourceOperations.count == 1 &&
+                       (stepPlan(candidate, nullptr, &stepWhy) || stepWhy)) {
+                if (stepWhy) return reject(diagnostics, stepWhy, candidate, convDiagnostic());
             } else if (gConvGeneration == 17 &&
                        (sourceOperations.count == 1 ||
                         ([schedule isEqualToString:@"linked"] &&
@@ -4854,9 +4990,15 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
             H13NormPlan normalizationPlan{};
             H13BroadcastPlan broadcastPlanned{};
             ANEGraphValue *broadcastConstant = nil;
-            // An H17 two-source PE op is one whole-tensor task (lowerOperation).
+            // An H17 two-source PE op is one whole-tensor task (lowerOperation),
+            // a transformer step a chain of them.
+            H17StepPlan stepPlanned;
             const BOOL peBinary = gConvGeneration == 17 &&
-                peBinaryPlan(operation, nullptr, nullptr);
+                (peBinaryPlan(operation, nullptr, nullptr) ||
+                 stepPlan(operation, &stepPlanned, nullptr));
+            if (stepPlanned.gamma)
+                recordTensor(tensors, stepPlanned.gamma, stepPlanned.gamma.type.shape,
+                             @"constant");
             // An H17 pool is one whole-tensor PE task as well.
             const BOOL pePool = gConvGeneration == 17 &&
                 poolPlan(operation, nullptr, nullptr, nullptr);
@@ -5140,7 +5282,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                     // A broadcast and a runtime-operand matmul read each
                     // operand whole, and the operands differ in size, so the
                     // program-wide slice counts do not apply to them.
-                    const BOOL wholeOperand = broadcast || runtimeWeight;
+                    const BOOL wholeOperand = broadcast || runtimeWeight || peBinary;
                     NSUInteger sliceElements =
                         wholeOperand ? fullElements : inputSliceElements;
                     NSUInteger physicalElements =

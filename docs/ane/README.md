@@ -34,3 +34,5 @@ Two later campaigns extend that corpus. The chain campaign mints the chains a tr
 Public Core ML is the supported application interface. Direct compilation and execution use private frameworks, undocumented driver interfaces, or research drivers. Software that depends on those layers must expect release-specific behavior. **Evidence: high for the public API boundary; medium for the reconstructed private stack.** See [Core ML](https://developer.apple.com/documentation/coreml), the historical [tinygrad stack trace](https://github.com/tinygrad/tinygrad/blob/1dcaecacc476ca6369b427961c578dddf2eb9f35/ane/README), and [Hollance's runtime notes](https://github.com/hollance/neural-engine/blob/d0bb5305a595a59142df47a4581e8b0b765a7385/docs/is-model-using-ane.md).
 
 [H14 formula convolution and linked DRAM schedules](h14-conv.md) documents the M2 field map, compile-only MobileNet probes, generic envelope and ABI-v2 runner.
+
+[H17 transformer ops](h17-transformer-ops.md) documents the `rms_norm`, `silu`, `gelu` and elementwise programs: tasks, limits, errors and M5 Pro runs.

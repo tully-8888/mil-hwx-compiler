@@ -320,6 +320,7 @@ test-h14-exp-model:
 test-h17-parity: $(BUILD)/mil-hwxc
 	python3 research/generate_h14_templates.py --check
 	python3 tests/test_h17_parity.py $(BUILD)/mil-hwxc H17
+	python3 tests/test_h17_transformer_cli.py $(BUILD)/mil-hwxc H17
 
 test-h18-parity: $(BUILD)/mil-hwxc
 	python3 research/generate_h14_templates.py --check

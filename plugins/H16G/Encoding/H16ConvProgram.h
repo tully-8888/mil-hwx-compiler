@@ -405,4 +405,32 @@ h13::Program encodeClassifier(Generation generation, ConvShape shape,
                               const std::uint8_t *weights, std::size_t weightBytes,
                               const std::uint8_t *bias, std::size_t biasBytes,
                               Layer *layer = nullptr);
+
+/// Empty when encodeRmsNorm covers x * gamma / sqrt(mean(x^2) + epsilon) over
+/// W: H17, a positive fp16 epsilon, no gamma or W fp16 values, one row of
+/// every channel within the L2 and the sizes the Linux driver loads.
+std::string rmsNormRefusal(Generation generation, h13::ElementwiseShape shape,
+                           std::uint16_t epsilon, std::size_t gammaBytes = 0);
+/// Standalone program: input 5, output 4, gamma in the kernel section.
+h13::Program encodeRmsNorm(Generation generation, h13::ElementwiseShape shape,
+                           std::uint16_t epsilon, const std::uint8_t *gamma = nullptr,
+                           std::size_t gammaBytes = 0);
+/// Activations of the form x * gate(x): the gate from one or two NE tables.
+enum class Activation : std::uint8_t { Silu, Gelu, GeluTanh, GeluSigmoid };
+/// Empty when encodeActivation covers the shape: H17, one row of every channel
+/// within the L2 and the sizes the Linux driver loads.
+std::string activationRefusal(Generation generation, Activation activation,
+                              h13::ElementwiseShape shape);
+/// Standalone program: input 5, output 4, the tables in the kernel section.
+h13::Program encodeActivation(Generation generation, Activation activation,
+                              h13::ElementwiseShape shape);
+
+/// Empty when encodePeBroadcast covers x op y: H17, C, H and W each equal or 1
+/// in one operand, any width, one row of every channel within the L2 and the
+/// sizes the Linux driver loads.
+std::string peBroadcastRefusal(Generation generation, h13::ElementwiseShape x,
+                               h13::ElementwiseShape y);
+/// Standalone program: inputs 5 (x) and 6 (y), output 4.
+h13::Program encodePeBroadcast(Generation generation, PeBinaryOp op,
+                               h13::ElementwiseShape x, h13::ElementwiseShape y);
 }
