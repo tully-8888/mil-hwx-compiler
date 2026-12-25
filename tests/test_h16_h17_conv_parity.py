@@ -89,8 +89,15 @@ def main():
             sparse += layers[0][4] == 2
         print(f'PASS {TARGET} {path.stem}')
     # Adjacent unmeasured schedules must fail, even when the H13 encoder works.
-    for layer in [(32,64,111,1,1,1,0), (64,256,56,1,1,1,0),
-                  (256,256,56,3,1,256,1)]:
+    # On H17 dense 1x1/3x3 stride-1 layers are built from rules
+    # (test_h17_dense_conv_cli.py), so test unmeasured depthwise, stride-2 and
+    # grouped layers there.
+    unmeasured = ([(256,256,56,3,1,256,1), (64,64,56,3,2,1,0),
+                   (64,64,56,3,1,4,0)]
+                  if TARGET == 'H17' else
+                  [(32,64,111,1,1,1,0), (64,256,56,1,1,1,0),
+                   (256,256,56,3,1,256,1)])
+    for layer in unmeasured:
         assert b'measured' in run('describe', [layer], False).stderr
     refused = run('describe', [(32,64,112,1,1,1,1), (64,128,112,1,1,1,1)], False)
     assert b'measured resident chains' in refused.stderr

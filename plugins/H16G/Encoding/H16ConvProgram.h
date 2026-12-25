@@ -51,6 +51,9 @@ struct Layer {
     // H17 fp16 weights: the accumulator adds products as multiples of
     // 2^-binaryPoint, 4...31 (0x4904 bits 8:13). 16 is the default.
     std::uint32_t binaryPoint = 16;
+    // H17 rule-built layers with one output: the fp16 bias, which is a task
+    // register (0x490c) and not part of the kernel.
+    std::uint16_t scalarBias = 0;
     // H17 linked chains only: the last layer is a two-source PE op of the
     // chain result and the program input (a residual skip) instead of a conv.
     struct PeTail {
@@ -224,12 +227,13 @@ TransformerLinearProgram encodeWhisperStem2(
 /// Materialize Whisper's encoder-axis transpose
 /// [1,C,1500] -> [1,1500,C] for C in {384,512}.
 TransformerLinearProgram encodeWhisperTranspose(std::uint32_t channels);
-// Empty only for one of the nine measured geometries. Bias, VALID, dilation
-// and general scheduling are deliberately outside this API's envelope.
-std::string convRefusal(ConvShape shape);
+// Empty for a geometry with a measured schedule. H17 also takes every dense
+// 1x1 and 3x3 stride-1 layer within the rules of H17DenseConv.h. VALID and
+// dilation are outside this API's envelope.
+std::string convRefusal(Generation generation, ConvShape shape);
 // A stricter boundary for executable packages: sparse H16/H17 kernel packing
 // and DRAM task synchronization have no proven implementation in this corpus.
-std::string executableRefusal(ConvShape shape);
+std::string executableRefusal(Generation generation, ConvShape shape);
 // Single conv or the measured two/three-stage resident chain. Stride-2 chunk
 // lengths here describe the campaign's legacy BLOBFILE view ONLY; they
 // must never be used to package arbitrary sparse weights.
@@ -371,6 +375,9 @@ h13::Program linkMobileNetL2(Generation generation,
                              const std::vector<h13::Program> &programs,
                              MobileNetL2Variant variant,
                              std::vector<h13::LinkedLayer> *layout);
+/// Packs an NE task: plain registers in address order, then the kernel base
+/// and, when the task has them, the source and result DMA addresses.
+void packRelocatedTask(Task &task);
 void fuseRelu(h13::Program &program);
 /// The 128-byte NE activation table of clip(lo, hi) (fp16 bits; ReLU6 is
 /// clip(0, 6)): piecewise linear, identity between the bounds.

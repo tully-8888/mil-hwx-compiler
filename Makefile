@@ -38,7 +38,7 @@ STAGED_DRIVER_SOURCES := lib/Driver/ANEStagedCompiler.mm plugins/H16G/Encoding/H
 PASS_SOURCES := lib/Pass/ANEPassManager.mm
 PLUGIN_SOURCES := lib/Plugin/ANEPluginRegistry.mm
 DRIVER_SOURCES := lib/Model/ANEBlobResolver.mm lib/Runtime/ANEExecutableBundle.mm lib/Driver/ANECompiler.mm
-H16_FORMULA_SOURCES := plugins/H16G/Encoding/H16ConvProgram.cpp plugins/H13/H13Program.cpp
+H16_FORMULA_SOURCES := plugins/H16G/Encoding/H16ConvProgram.cpp plugins/H16G/Encoding/H17DenseConv.cpp plugins/H13/H13Program.cpp
 PRODUCTION_COMPILER_SOURCES := $(SUPPORT_SOURCES) $(MIL_LEXER_SOURCES) $(MIL_PARSER_SOURCES) $(GRAPH_SOURCES) $(OP_GRAPH_SOURCES) $(TRANSFORM_SOURCES) $(FUSION_SOURCES) $(LEGALIZE_SOURCES) $(SCHEDULED_SOURCES) $(STRUCTURED_TD_SOURCES) $(OBJECT_WRITER_SOURCES) $(CONSTANT_PACKER_SOURCES) $(STAGED_DRIVER_SOURCES) $(H16_FORMULA_SOURCES) lib/Driver/ANECompiler.mm lib/Model/ANEBlobResolver.mm lib/HWX/ANEHWXArtifact.mm lib/HWX/HWXImage.mm lib/Runtime/ANEExecutableBundle.mm
 RUNTIME_SOURCES := lib/Runtime/ANEProvisionedRuntime.mm
 RUNTIME_BUNDLE_SOURCES := lib/HWX/ANEHWXArtifact.mm lib/HWX/HWXImage.mm lib/IR/ANEGraphIR.mm lib/Runtime/ANEExecutableBundle.mm $(RUNTIME_SOURCES)
@@ -386,23 +386,26 @@ test-h14-conv-portable: $(BUILD)/h14_conv_probe $(BUILD)/test_h14_conv_encoding
 	python3 tests/test_h14_conv_cli.py $(BUILD)/h14_conv_probe --probe
 
 H16_CONV_SOURCES := $(H16_FORMULA_SOURCES)
-$(BUILD)/h16_conv_formula.o: $(H16_CONV_SOURCES) plugins/H16G/Encoding/H16ConvProgram.h plugins/H16G/Encoding/H16ResNet50Facts.inc plugins/H13/H13Program.h | $(BUILD)
+H16_CONV_OBJECTS := $(BUILD)/h16_conv_formula.o $(BUILD)/h17_dense_conv.o $(BUILD)/h16_conv_support.o
+$(BUILD)/h16_conv_formula.o: $(H16_CONV_SOURCES) plugins/H16G/Encoding/H16ConvProgram.h plugins/H16G/Encoding/H17DenseConv.h plugins/H16G/Encoding/H16ResNet50Facts.inc plugins/H13/H13Program.h | $(BUILD)
+	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -c $< -o $@
+$(BUILD)/h17_dense_conv.o: plugins/H16G/Encoding/H17DenseConv.cpp plugins/H16G/Encoding/H17DenseConv.h plugins/H16G/Encoding/H16ConvProgram.h plugins/H13/H13Program.h | $(BUILD)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -c $< -o $@
 $(BUILD)/h16_conv_support.o: plugins/H13/H13Program.cpp plugins/H13/H13Program.h $(wildcard plugins/H13/*.inc) | $(BUILD)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror -c $< -o $@
-$(BUILD)/h16_conv_dump: tests/h16_conv_dump.cpp $(BUILD)/h16_conv_formula.o $(BUILD)/h16_conv_support.o | $(BUILD)
+$(BUILD)/h16_conv_dump: tests/h16_conv_dump.cpp $(H16_CONV_OBJECTS) | $(BUILD)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror $^ -o $@
-$(BUILD)/h16_transformer_linear_dump: tests/h16_transformer_linear_dump.cpp $(BUILD)/h16_conv_formula.o $(BUILD)/h16_conv_support.o | $(BUILD)
+$(BUILD)/h16_transformer_linear_dump: tests/h16_transformer_linear_dump.cpp $(H16_CONV_OBJECTS) | $(BUILD)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror $^ -o $@
-$(BUILD)/h16_whisper_stem_dump: tests/h16_whisper_stem_dump.cpp $(BUILD)/h16_conv_formula.o $(BUILD)/h16_conv_support.o | $(BUILD)
+$(BUILD)/h16_whisper_stem_dump: tests/h16_whisper_stem_dump.cpp $(H16_CONV_OBJECTS) | $(BUILD)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror $^ -o $@
-$(BUILD)/h16_transformer_attention_dump: tests/h16_transformer_attention_dump.cpp $(BUILD)/h16_conv_formula.o $(BUILD)/h16_conv_support.o | $(BUILD)
+$(BUILD)/h16_transformer_attention_dump: tests/h16_transformer_attention_dump.cpp $(H16_CONV_OBJECTS) | $(BUILD)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror $^ -o $@
-$(BUILD)/test_h16g_resnet50_packing: tests/test_h16g_resnet50_packing.cpp $(BUILD)/h16_conv_formula.o $(BUILD)/h16_conv_support.o | $(BUILD)
+$(BUILD)/test_h16g_resnet50_packing: tests/test_h16g_resnet50_packing.cpp $(H16_CONV_OBJECTS) | $(BUILD)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror $^ -o $@
-$(BUILD)/test_h16g_resnet50_program: tests/test_h16g_resnet50_program.cpp $(BUILD)/h16_conv_formula.o $(BUILD)/h16_conv_support.o | $(BUILD)
+$(BUILD)/test_h16g_resnet50_program: tests/test_h16g_resnet50_program.cpp $(H16_CONV_OBJECTS) | $(BUILD)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror $^ -o $@
-$(BUILD)/h16_transformer_layer_norm_dump: tests/h16_transformer_layer_norm_dump.cpp $(BUILD)/h16_conv_formula.o $(BUILD)/h16_conv_support.o | $(BUILD)
+$(BUILD)/h16_transformer_layer_norm_dump: tests/h16_transformer_layer_norm_dump.cpp $(H16_CONV_OBJECTS) | $(BUILD)
 	$(CXX) -O2 -std=c++17 -Wall -Wextra -Werror $^ -o $@
 
 .PHONY: test-h16g test-h17 test-h16g-conv-parity test-h17-conv-parity
@@ -429,6 +432,7 @@ test-h16g-attention-reference:
 test-h17: test-h17-conv-parity $(BUILD)/mil-hwxc
 	python3 tests/test_h16_h17_conv_cli.py $(BUILD)/mil-hwxc H17
 	python3 tests/test_h17_conv_binary_point_cli.py $(BUILD)/mil-hwxc
+	python3 tests/test_h17_dense_conv_cli.py $(BUILD)/mil-hwxc
 test-h16g-conv-parity: $(BUILD)/h16_conv_dump
 	python3 tests/test_h16_h17_conv_parity.py $< H16G
 test-h17-conv-parity: $(BUILD)/h16_conv_dump

@@ -1,4 +1,5 @@
 #include "H16ConvProgram.h"
+#include "H17DenseConv.h"
 
 #include <algorithm>
 #include <cmath>
@@ -41,6 +42,8 @@ struct Schedule {
     U32 resultRows = 0;
     // Standalone header word 4 carries the 0xfff800 window bits.
     bool headerWindow = true;
+    // Recorded and run on H16G only.
+    bool h16gOnly = false;
 };
 // Scheduler outputs, not extrapolated shape formulas. See h16-h17-conv.md.
 // Rows below the first block come from the round-2 corpus
@@ -78,12 +81,13 @@ constexpr Schedule schedules[] = {
     {128,128,56,1,1,1,false,56,0x50,0x240000,false,-1},
     // Denoise CNN on the 2x2 space-to-depth grid of a 1080p luma frame
     // (960x540), standalone biased layers, from our own models compiled on
-    // the M4 Pro (traces/ane/20261111-denoise-h16g-macos/grid).
-    {4,32,960,1,1,1,true,540,0,0x210000,true,1,540,128,0,0,false},
-    {32,32,960,3,1,32,true,272,0,0x211100,true,0,540,104,0,273,false},
-    {32,32,960,1,1,1,true,4,0x50,0x1a0000,true,10,540,256,4,0,false},
-    {32,32,960,3,1,1,true,256,0,0x1a2200,true,10,540,104,4,0},
-    {32,16,960,1,1,1,true,16,0x50,0xa2200,true,43,540,64,8,0,false},
+    // the M4 Pro (traces/ane/20261111-denoise-h16g-macos/grid). The schedule
+    // words are H16G's: the dense 3x3 row never finishes on H17.
+    {4,32,960,1,1,1,true,540,0,0x210000,true,1,540,128,0,0,false,true},
+    {32,32,960,3,1,32,true,272,0,0x211100,true,0,540,104,0,273,false,true},
+    {32,32,960,1,1,1,true,4,0x50,0x1a0000,true,10,540,256,4,0,false,true},
+    {32,32,960,3,1,1,true,256,0,0x1a2200,true,10,540,104,4,0,true,true},
+    {32,16,960,1,1,1,true,16,0x50,0xa2200,true,43,540,64,8,0,false,true},
 };
 const Schedule *schedule(ConvShape s) {
     const Schedule *plain = nullptr;
@@ -100,6 +104,34 @@ const Schedule *schedule(ConvShape s) {
     return s.bias ? plain : nullptr;
 }
 U32 align64(U32 n) { return (n + 63) & ~U32(63); }
+// The recorded row a layer uses on this generation.
+const Schedule *recorded(Generation gen, ConvShape s) {
+    const Schedule *p = schedule(s);
+    if (!p || gen != Generation::H17) return p;
+    if (p->h16gOnly) return nullptr;
+    // A plain row with kernel chunks of at most 64 KiB is no schedule for a
+    // biased layer with larger ones: 512->1024 at 14x14 and at 28x28 never
+    // finish that way.
+    const U32 bytes = 2*(s.input.channels/s.groups)*s.kernel*s.kernelWidth;
+    const U32 outputs = p->chunkOutputs ? p->chunkOutputs : s.output.channels/16;
+    if (s.bias && !p->bias && bytes*outputs <= 0x10000 && (bytes+2)*outputs > 0x10000) return nullptr;
+    return p;
+}
+// H17 builds a dense fp16 layer without a recorded row from the rules in
+// H17DenseConv.h.
+bool ruleBuilt(Generation gen, const Layer &l) {
+    return gen == Generation::H17 && !l.quant.enabled && !l.classifier && !l.pe.enabled &&
+           !l.pool.enabled && !recorded(gen,l.shape) &&
+           denseConvRefusal(l.shape,l.lut ? 128 : 0).empty();
+}
+// convRefusal for a layer. Quantized weights need a recorded row, and a fused
+// table takes kernel memory.
+std::string layerRefusal(Generation gen, const Layer &l) {
+    if (auto why = convRefusal(gen,l.shape); !why.empty()) return why;
+    if (recorded(gen,l.shape) || ruleBuilt(gen,l)) return {};
+    return l.quant.enabled ? "quantized conv weights need a measured schedule"
+                           : denseConvRefusal(l.shape,128);
+}
 // NE 0x4904 bits 8:13 place the accumulator's binary point, as a signed offset
 // from 20. The default word 0x103c00 holds -4 there: binary point 16.
 constexpr U32 macBinaryPoint(U32 binaryPoint) { return ((binaryPoint-20)&0x3fu)<<8; }
@@ -1176,7 +1208,7 @@ TransformerLinearProgram encodeWhisperTranspose(U32 channels) {
     return result;
 }
 
-std::string convRefusal(ConvShape s) {
+std::string convRefusal(Generation gen, ConvShape s) {
     if (s.kernel!=s.kernelWidth || (s.kernel!=1 && s.kernel!=3))
         return "only measured square 1x1/3x3 kernels are supported";
     if (!s.stride || s.output.width!=(s.input.width+s.stride-1)/s.stride ||
@@ -1184,11 +1216,13 @@ std::string convRefusal(ConvShape s) {
         return "only SAME surfaces are supported";
     if (s.input.width!=s.input.height && s.stride!=1)
         return "only the measured square surfaces are supported at stride 2";
-    if (!schedule(s)) return "geometry has no measured H16G/H17 schedule (TileHeight, skew, result mode)";
-    return {};
+    if (recorded(gen,s)) return {};
+    if (gen==Generation::H17 && s.stride==1 && s.groups==1) return denseConvRefusal(s);
+    if (schedule(s)) return "geometry has a measured schedule for H16G only";
+    return "geometry has no measured H16G/H17 schedule (TileHeight, skew, result mode)";
 }
-std::string executableRefusal(ConvShape s) {
-    if (auto why=convRefusal(s); !why.empty()) return why;
+std::string executableRefusal(Generation gen, ConvShape s) {
+    if (auto why=convRefusal(gen,s); !why.empty()) return why;
     if (s.stride==2) return sparseStride2Refusal(s);
     return {};
 }
@@ -1200,12 +1234,116 @@ static std::vector<std::uint8_t> streamPrologue(Generation gen) {
     if (gen==Generation::H16G) stream[0]=1;
     return stream;
 }
+namespace {
+struct DenseConvPlacement {
+    unsigned taskId = 0, taskCount = 1;  // of the program
+    bool ordered = false;                // wait until the task before has written its result
+    // Offsets in the scratch allocation of a linked chain; the program's own
+    // surfaces without them.
+    std::optional<U32> source{}, result{};
+    std::uint64_t kernelBase = 0;
+};
+// One task of a rule-built layer. The register words follow
+// aurora-silicon/vane 3176eeb (Vane/Conv.lean, Vane/TaskStream.lean):
+//   MIT License, Copyright (c) 2026 Bartosz Nitka
+Task denseConvTask(const Layer &layer, const DenseConvSlice &slice, const DenseConvPlacement &at) {
+    const ConvShape s=layer.shape;
+    const bool first=at.taskId==0, last=at.taskId+1==at.taskCount, waits=!first && (at.ordered || slice.sharesL2);
+    const U32 id=at.taskId<<16, pixels=denseConvRowPixels(s), stagedRow=2*pixels*s.input.channels;
+    const U32 inputRow=align64(2*s.input.width), outputRow=align64(2*s.output.width);
+    Task t;
+    t.header={at.taskId,0,(first ? 0x68u : 0u) | (last ? 0x04000000u : 0u),0,
+              first ? kDispatchLimitFirst : last ? kDispatchLimitFinal : kDispatchLimitMiddleH17,
+              0,0,0,last ? 0x00050009u : 0x00050001u};
+    auto &r=t.registers;
+    r[0x0004]=s.input.width; r[0x0008]=s.input.height; r[0x000c]=s.input.channels;
+    r[0x0014]=s.output.width; r[0x0018]=s.output.height; r[0x001c]=slice.outputs; r[0x0024]=1;
+    r[0x0028]=s.kernel==1 ? 0x5000a041 : 0x5042a0c3;
+    r[0x0034]=slice.tileHeight;
+    // Bits 16:18: how often a strip is halved to divide the last one, which
+    // counts in steps of 64 pixels.
+    const U32 strip=denseConvStripPixels(s), lastStrip=(align64(s.output.width)-1)%strip+1;
+    U32 halvings=0;
+    while (lastStrip%(strip>>halvings)) ++halvings;
+    r[0x003c]=slice.groupsLog2<<19 | halvings<<16;
+    const U32 wide=strip/256;
+    r[0x0040]=slice.blockLog2 | wide<<3 | (4-slice.groupsLog2-wide)<<4;
+    r[0x004c]=0x200000;
+    // Port waits: bit 5 holds the L2 reads until the NE tasks before are done.
+    r[0x4104]=first ? 0x500172 : 0x142 | (waits ? 0x20u : 0u);
+    if (first) r[0x4108]=0x500130;
+    r[0x4110]=slice.source; r[0x4114]=2*pixels; r[0x4118]=r[0x411c]=r[0x4120]=stagedRow;
+    r[0x4148]=first ? 0x50017a : 0x14a; r[0x414c]=slice.result;
+    r[0x4900]=0x10000082;
+    r[0x4904]=0x100000 | macBinaryPoint(layer.binaryPoint) | (denseConvKernelBias(s) ? 0x10 : 0) |
+              (layer.lut ? 0x20000 : layer.relu ? 0x10000 : 0);
+    if (s.output.channels==1) r[0x490c]=layer.scalarBias;
+    r[0x4910]=0x3c00;
+    // Dependency kind 1 holds the input DMA until the task before has written
+    // its result.
+    r[0x4d00]=(waits ? 0x10000000u : 0u) | id | 0x21; r[0x4d08]=0xce;
+    r[0x4d10]=at.source.value_or(0); r[0x4d14]=0;
+    r[0x4d18]=inputRow; r[0x4d1c]=inputRow*s.input.height; r[0x4d68]=0x1002031;
+    // Each task writes its channels straight into the layer's result.
+    const U32 plane=outputRow*s.output.height;
+    r[0x5100]=0x01000000 | id | (at.result ? 0xe1 : 0x21);
+    r[0x5108]=at.result.value_or(0)+slice.firstOutput*plane; r[0x510c]=0;
+    r[0x5110]=outputRow; r[0x5114]=plane; r[0x5138]=0x1302031;
+    r[0x5500]=(at.taskId+1)<<16 | (last ? 0x2c0 : 0x240);
+    r[0x5510]=U32(at.kernelBase); r[0x5514]=0;
+    U32 offset=0;
+    for (U32 slot=0;slot<16;++slot) {
+        const U32 perGroup=16u>>slice.groupsLog2;
+        const U32 bytes=slot%perGroup ? 0 : slice.groupBytes[slot/perGroup];
+        if (bytes) { r[0x5560+4*slot]=offset; r[0x55a0+4*slot]=bytes; }
+        if (bytes || !first) r[0x5520+4*slot]=id | (bytes ? 0x21 : 0x20);
+        offset+=bytes;
+    }
+    if (last) {
+        r[0x5900]=0x12; r[0x5904]=0xa000a0; r[0x5908]=id | 0xe0;
+        r[0x5918]=0; r[0x5928]=0x7f0000; r[0x592c]=0x20010701;
+    }
+    if (at.source) t.sourceSlotFlags=taskBar(3);
+    if (at.result) t.resultSlotFlags=taskBar(3);
+    packRelocatedTask(t);
+    return t;
+}
+std::vector<DenseConvSlice> ruleSlices(const Layer &layer) {
+    return denseConvSlices(layer.shape,layer.lut ? 128 : 0);
+}
+void appendDenseConv(Description &out, const Layer &layer, const std::vector<DenseConvSlice> &slices,
+                     DenseConvPlacement at) {
+    for (const auto &slice:slices) {
+        std::uint64_t nextKernelBase=at.kernelBase;
+        for (U32 n:slice.groupBytes) nextKernelBase+=n;
+        if (nextKernelBase>0x10000000ull)
+            throw std::invalid_argument("a DRAM chain's kernel section exceeds the 256 MiB loader limit");
+        Task t=denseConvTask(layer,slice,at);
+        out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
+        out.kernelRelocations.push_back(out.stream.size()+t.kernelRelocation);
+        out.stream.insert(out.stream.end(),t.bytes.begin(),t.bytes.end());
+        out.tasks.push_back(std::move(t));
+        at.kernelBase=nextKernelBase;
+        ++at.taskId;
+    }
+    out.kernelBytes=at.kernelBase;
+}
+}
 Description describe(Generation gen, const std::vector<Layer> &layers, bool sparseStride2) {
     if (gen!=Generation::H16G && gen!=Generation::H17)
         throw std::invalid_argument("unsupported convolution generation");
     if (layers.empty() || layers.size()>3) throw std::invalid_argument("only measured one/two/three-task schedules are supported");
-    for (const auto &l:layers) if (auto why=convRefusal(l.shape); !why.empty()) throw std::invalid_argument(why);
+    for (const auto &l:layers) if (auto why=layerRefusal(gen,l); !why.empty()) throw std::invalid_argument(why);
     const unsigned count=static_cast<unsigned>(layers.size());
+    if (count==1 && ruleBuilt(gen,layers[0])) {
+        const auto slices=ruleSlices(layers[0]);
+        DenseConvPlacement at;
+        at.taskCount=unsigned(slices.size());
+        Description dense;
+        dense.stream=streamPrologue(gen);
+        appendDenseConv(dense,layers[0],slices,at);
+        return dense;
+    }
     if (count>1) {
         const unsigned pw=count==3 ? 1 : 0;
         const auto &d=layers[pw].shape;
@@ -1673,6 +1811,7 @@ static unsigned dramChainTaskCount(Generation gen, const std::vector<Layer> &lay
     for (const auto &l:layers)
         n+=l.classifier ? unsigned(classifierSliceWidths(gen,l.shape).size())
          : l.pool.enabled ? unsigned(poolChannelSlices(gen,l.pool.op,l.pool.shape).size())
+         : ruleBuilt(gen,l) ? unsigned(ruleSlices(l).size())
          : 1u;
     return n;
 }
@@ -1715,14 +1854,19 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
                 throw std::invalid_argument("a PE pool tail must match the previous layer's result");
             if (auto why=poolRefusal(gen,l.pool.op,l.pool.shape); !why.empty())
                 throw std::invalid_argument(why);
-        } else if (auto why=convRefusal(l.shape); !why.empty()) throw std::invalid_argument(why);
+        } else if (auto why=layerRefusal(gen,l); !why.empty()) throw std::invalid_argument(why);
     }
+    // The tasks of a rule-built layer write one surface in parts. With such a
+    // layer every conv task waits until the task before has written its result.
+    const bool ordered=std::any_of(layers.begin(),layers.end(),[&](const Layer &l) { return ruleBuilt(gen,l); });
+    if (ordered && form!=DramEdgeForm::DependencyOnly)
+        throw std::invalid_argument("a rule-built conv is linked in a DependencyOnly chain only");
     const unsigned physical=dramChainTaskCount(gen,layers);
     if (physical>255) throw std::invalid_argument("a DRAM chain has at most 255 tasks");
     const bool h17=gen==Generation::H17;
     Description out;
     out.stream=streamPrologue(gen);
-    U32 kernelBase=0;
+    std::uint64_t kernelBase=0;
     unsigned nextTaskId=0;
     for (unsigned i=0;i<count;++i) {
         const auto s=layers[i].shape;
@@ -1748,13 +1892,17 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
             const auto widths=classifierSliceWidths(gen,s);
             U32 firstOutput=0;
             for (std::size_t k=0;k<widths.size();++k) {
+                std::uint64_t nextKernelBase=kernelBase;
+                for (U32 n:classifierSlotBytes(s.input.channels,widths[k],s.bias)) nextKernelBase+=n;
+                if (nextKernelBase>0x10000000ull)
+                    throw std::invalid_argument("a DRAM chain's kernel section exceeds the 256 MiB loader limit");
                 Task t=classifierTask(s.input.channels,widths[k],firstOutput,s.bias,
                                       nextTaskId++,physical,3,((i-1)%2)*scratchRegionBytes,
-                                      kernelBase,true);
+                                      U32(kernelBase),true);
                 out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
                 out.kernelRelocations.push_back(out.stream.size()+t.kernelRelocation);
                 out.stream.insert(out.stream.end(),t.bytes.begin(),t.bytes.end());
-                for (U32 n:classifierSlotBytes(s.input.channels,widths[k],s.bias)) kernelBase+=n;
+                kernelBase=nextKernelBase;
                 firstOutput+=widths[k];
                 out.tasks.push_back(std::move(t));
             }
@@ -1777,10 +1925,24 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
             }
             continue;
         }
+        if (ruleBuilt(gen,layers[i])) {
+            const auto slices=ruleSlices(layers[i]);
+            DenseConvPlacement at;
+            at.taskId=nextTaskId; at.taskCount=physical; at.ordered=true; at.kernelBase=kernelBase;
+            if (!first) at.source=((i-1)%2)*scratchRegionBytes;
+            if (!last) at.result=(i%2)*scratchRegionBytes;
+            appendDenseConv(out,layers[i],slices,at);
+            nextTaskId+=unsigned(slices.size()); kernelBase=out.kernelBytes;
+            continue;
+        }
         // Each task keeps its measured standalone form (dense kernels) and
         // gains the chain's ID, header and DRAM edge fields (r2, DRAM chain).
+        std::uint64_t length=0;
+        for (U32 n:layers[i].kernelChunks[0] ? layers[i].kernelChunks : chunks(s,true)) length+=n;
+        if (kernelBase+length>0x10000000ull)
+            throw std::invalid_argument("a DRAM chain's kernel section exceeds the 256 MiB loader limit");
         const unsigned tid=nextTaskId++;
-        Task t=task(gen,layers[i],true,0,1,0,0,kernelBase,0,0);
+        Task t=task(gen,layers[i],true,0,1,0,0,U32(kernelBase),0,0);
         auto &r=t.registers;
         t.header={tid,0,(first ? 0x68u : 0u) | (last ? 0x04000000u : 0u),0,
                   first ? kDispatchLimitFirst : (last ? kDispatchLimitFinal :
@@ -1793,7 +1955,8 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
         const U32 region=scratchRegionBytes;
         if (!first) {
             const U32 low=form==DramEdgeForm::Measured ? 0x41 : 0x21;
-            r[0x4d00]=(form==DramEdgeForm::None ? 0u : 0x20000000u) | tid<<16 | low;
+            const U32 kind=form==DramEdgeForm::None ? 0u : ordered ? 1u : 2u;
+            r[0x4d00]=kind<<28 | tid<<16 | low;
             if (form==DramEdgeForm::Measured) r[0x4d08]=0x4e;
             r[0x4d10]=((i-1)%2)*region;
             t.sourceSlotFlags=0x21800000;
@@ -1811,12 +1974,11 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
         out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
         out.kernelRelocations.push_back(out.stream.size()+t.kernelRelocation);
         out.stream.insert(out.stream.end(),t.bytes.begin(),t.bytes.end());
-        U32 length=0; for (U32 n:layers[i].kernelChunks[0] ? layers[i].kernelChunks : chunks(s,true)) length+=n;
         kernelBase+=length;
         out.tasks.push_back(std::move(t));
     }
     // The loader maps the kernel section only up to 256 MiB.
-    if (kernelBase>0x10000000u)
+    if (kernelBase>0x10000000ull)
         throw std::invalid_argument("a DRAM chain's kernel section exceeds the 256 MiB loader limit");
     out.kernelBytes=kernelBase;
     return out;
@@ -2217,7 +2379,7 @@ h13::Program standaloneConv(Generation gen, const Layer &layer,
     if (constants.size()!=d.kernelBytes) throw std::logic_error("packed kernel disagrees with the chunk table");
     h13::Program p;
     p.task=std::move(d.stream); p.constants=std::move(constants);
-    p.firstTaskBytes=p.task.size(); p.taskCount=1;
+    p.firstTaskBytes=p.task.size(); p.taskCount=U32(d.tasks.size());
     p.constantOffsetBytes=(p.task.size()+63)&~std::size_t(63);
     p.kernelRelocations=std::move(d.kernelRelocations);
     const auto tensor=[](h13::ElementwiseShape shape, U32 index) {
@@ -2226,6 +2388,15 @@ h13::Program standaloneConv(Generation gen, const Layer &layer,
         return h13::TensorLayout{index,{1,shape.channels,shape.height,shape.width,plane,row},bytes};
     };
     p.inputs={tensor(s.input,5)}; p.output=tensor(s.output,4);
+    if (p.task.size()>0x60000)
+        throw std::invalid_argument("the task stream exceeds the 384 KiB loader limit");
+    const std::uint64_t textBytes=std::max<std::uint64_t>(
+        0x8000ull,(std::uint64_t(p.constantOffsetBytes)+0x4000ull+0x3fffull)&~std::uint64_t(0x3fffull));
+    const std::uint64_t kernBytes=(std::uint64_t(p.constants.size())+0x3fffull)&~std::uint64_t(0x3fffull);
+    if (std::max({p.inputs[0].allocationBytes,p.output.allocationBytes,kernBytes})>0x10000000ull)
+        throw std::invalid_argument("a surface or the kernel section exceeds the 256 MiB loader limit");
+    if (p.inputs[0].allocationBytes+p.output.allocationBytes+kernBytes+textBytes>0x20000000ull)
+        throw std::invalid_argument("the surfaces and the kernel section exceed the 512 MiB loader limit");
     p.formulaBuilt=true; p.depthwiseConv=s.groups==s.input.channels;
     return p;
 }
@@ -2233,13 +2404,23 @@ h13::Program standaloneConv(Generation gen, const Layer &layer,
 h13::Program encodeConv(Generation gen, ConvShape s, const std::uint8_t *weights, std::size_t size,
                         const std::uint8_t *bias, std::size_t biasBytes, Layer *layerOut,
                         std::optional<std::uint32_t> binaryPoint) {
-    if (auto why=executableRefusal(s); !why.empty()) throw std::invalid_argument(why);
+    if (auto why=executableRefusal(gen,s); !why.empty()) throw std::invalid_argument(why);
     if (binaryPoint && (gen!=Generation::H17 || *binaryPoint<4 || *binaryPoint>31))
         throw std::invalid_argument("the accumulator binary point is encoded for H17 only, from 4 to 31");
     Layer layer{s,false};
     layer.binaryPoint=binaryPoint.value_or(layer.binaryPoint);
     std::vector<std::uint8_t> constants;
-    if (s.stride==2) {
+    if (ruleBuilt(gen,layer)) {
+        if (size!=std::size_t(s.output.channels)*s.input.channels*s.kernel*s.kernel*2 ||
+            s.bias!=(bias!=nullptr) || (bias && biasBytes!=std::size_t(s.output.channels)*2))
+            throw std::invalid_argument("a dense conv needs Cout*Cin*k*k fp16 weights (and Cout bias halfwords)");
+        constants=packDenseConv(s,weights,bias);
+        if (bias && s.output.channels==1) {
+            layer.scalarBias=std::uint16_t(bias[0] | bias[1]<<8);
+            if ((layer.scalarBias&0x7c00)==0x7c00)
+                throw std::invalid_argument("the bias of a one-output layer must be finite");
+        }
+    } else if (s.stride==2) {
         const std::size_t want=std::size_t(s.output.channels)*s.input.channels/s.groups*9*2;
         if (!weights || size!=want || (s.bias != (bias!=nullptr)) ||
             (bias && biasBytes!=std::size_t(s.output.channels)*2))
@@ -2293,10 +2474,11 @@ bool finiteHalf(std::uint16_t h) { return (h&0x7c00)!=0x7c00; }
 }
 std::string quantConvRefusal(Generation gen, ConvShape s) {
     if (gen!=Generation::H17) return "quantized conv weights are encoded for H17 only";
-    if (auto why=executableRefusal(s); !why.empty()) return why;
+    if (auto why=executableRefusal(gen,s); !why.empty()) return why;
     if (s.kernel!=s.kernelWidth || (s.kernel!=1 && s.kernel!=3) || s.stride!=1 || s.groups!=1)
         return "quantized conv weights cover dense 1x1 and 3x3 stride-1 layers only";
-    const Schedule *p=schedule(s);
+    const Schedule *p=recorded(gen,s);
+    if (!p) return "quantized conv weights need a measured schedule";
     const U32 lanes=s.output.channels/16;
     const U32 cap=std::max(s.input.height,s.input.width)<=8 ? 32 : 16;
     if (s.output.channels%16 || !lanes || (lanes&(lanes-1)) || lanes>cap ||
@@ -2470,6 +2652,11 @@ h13::Program fuseClipLut(Generation gen, const h13::Program &p, Layer &layer,
     if (layer.quant.enabled) throw std::invalid_argument("fused clip needs fp16 conv weights");
     if (layer.relu || layer.lut) throw std::invalid_argument("conv already has a fused activation");
     const auto table=clipLutTable(lo,hi);
+    if (ruleBuilt(gen,layer)) {
+        auto packed=addDenseConvTable(layer.shape,p.constants,{table.begin(),table.end()});
+        layer.lut=true;
+        return standaloneConv(gen,layer,std::move(packed));
+    }
     auto sizes=layer.kernelChunks[0] ? layer.kernelChunks : chunks(layer.shape,true);
     std::size_t total=0;
     for (U32 n : sizes) total+=n;
@@ -3192,28 +3379,55 @@ h13::Program encodeClassifier(Generation gen, ConvShape s, const std::uint8_t *w
     if (layerOut) { *layerOut=Layer{s,false}; layerOut->classifier=true; }
     return p;
 }
+void packRelocatedTask(Task &t) {
+    Task plain=t;
+    for (U32 a:{0x4d00u,0x4d10u,0x4d14u,0x5100u,0x5108u,0x510cu,0x5510u,0x5514u}) plain.registers.erase(a);
+    packPlainGreedy(plain);
+    t.bytes=std::move(plain.bytes);
+    record(t,{0x5510,0x5514},t.kernelSlotFlags);
+    if (t.registers.count(0x4d00)) {
+        record(t,{0x4d10,0x4d14},t.sourceSlotFlags); record(t,{0x4d00},taskBar(4));
+    }
+    if (t.registers.count(0x5100)) {
+        record(t,{0x5108,0x510c},t.resultSlotFlags); record(t,{0x5100},taskBar(4));
+    }
+    if (t.bytes.size()/4>0x7ff) throw std::invalid_argument("task exceeds TaskSize");
+    t.header[0]=U32(t.bytes.size()/4)<<16 | (t.header[0]&0xffff);
+    store(t.bytes,0,t.header[0]);
+}
 void fuseRelu(h13::Program &p) {
     // Repack through the descriptor's register record; do not scan arbitrary
     // payload words for a MAC literal.
-    std::size_t cursor=16+9*4;
-    while (cursor<p.task.size()) {
-        U32 h=0; for (unsigned b=0;b<4;++b) h|=U32(p.task[cursor+b])<<(8*b);
-        cursor+=4;
-        const U32 base=(h&0x7fff)*4;
-        std::vector<U32> addresses{base};
-        if (h&0x80000000) {
-            for (unsigned bit=0;bit<16;++bit) if (h&(1u<<(15+bit))) addresses.push_back(base+4*(bit+1));
-        } else for (unsigned i=1;i<=((h>>15)&0x3f);++i) addresses.push_back(base+4*i);
-        for (U32 a:addresses) {
-            if (a==0x4904) {
-                // Set the MAC ReLU bit; keep the bias bit and the rest.
-                U32 v=0; for (unsigned b=0;b<4;++b) v|=U32(p.task[cursor+b])<<(8*b);
-                store(p.task,cursor,v|0x10000); return;
-            }
+    const auto load=[&](std::size_t at) {
+        if (at>p.task.size() || p.task.size()-at<4) throw std::logic_error("H16/H17 task record is cut short");
+        U32 v=0; for (unsigned b=0;b<4;++b) v|=U32(p.task[at+b])<<(8*b);
+        return v;
+    };
+    std::size_t start=16;
+    for (U32 task=0;task<p.taskCount;++task) {
+        const std::size_t words=(load(start)>>16)&0x7ff;
+        const std::size_t end=start+4*words;
+        if (words<9 || end>p.task.size()) throw std::logic_error("H16/H17 task record is cut short");
+        bool found=false;
+        for (std::size_t cursor=start+9*4;!found && cursor<end;) {
+            const U32 h=load(cursor);
             cursor+=4;
+            const U32 base=(h&0x7fff)*4;
+            std::vector<U32> addresses{base};
+            if (h&0x80000000) {
+                for (unsigned bit=0;bit<16;++bit) if (h&(1u<<(15+bit))) addresses.push_back(base+4*(bit+1));
+            } else for (unsigned i=1;i<=((h>>15)&0x3f);++i) addresses.push_back(base+4*i);
+            for (U32 a:addresses) {
+                if (a==0x4904) {
+                    // Set the MAC ReLU bit; keep the bias bit and the rest.
+                    store(p.task,cursor,load(cursor)|0x10000); found=true; break;
+                }
+                cursor+=4;
+            }
         }
+        if (!found) throw std::logic_error("H16/H17 task has no NE MAC configuration");
+        start=(end+15)&~std::size_t(15);
     }
-    throw std::logic_error("H16/H17 task has no NE MAC configuration");
 }
 h13::Program linkDramChain(Generation gen, const std::vector<Layer> &layers,
                            const std::vector<h13::Program> &programs,
@@ -3226,18 +3440,18 @@ h13::Program linkDramChain(Generation gen, const std::vector<Layer> &layers,
     for (std::size_t i=0;i+1<programs.size();++i)
         region=std::max<std::uint64_t>(region,programs[i].output.allocationBytes);
     region=(region+0x3fff)&~std::uint64_t(0x3fff);
-    if (region>0x80000000ull) throw std::invalid_argument("intermediate surface exceeds the scratch envelope");
+    if (2*region>0x10000000ull)
+        throw std::invalid_argument("the chain's intermediate surfaces exceed the 256 MiB loader limit");
     const auto d=describeDramChain(gen,layers,DramEdgeForm::DependencyOnly,U32(region));
     h13::Program out;
     out.task=d.stream;
     U32 firstTask=0;
     for (std::size_t i=0;i<programs.size();++i) {
         // Each standalone section is packed back to back; the chain's kernel
-        // bases are the running sum of the same chunk tables. A classifier
-        // layer is several tasks; it is last, so the edge parity stays by
-        // layer position.
+        // bases are the running sum of the same chunk tables. A layer can be
+        // several tasks; the edge parity goes by layer position.
         out.constants.insert(out.constants.end(),programs[i].constants.begin(),programs[i].constants.end());
-        const U32 tasks=(layers[i].classifier || layers[i].pool.enabled) ? programs[i].taskCount : 1u;
+        const U32 tasks=programs[i].taskCount;
         if (layout) layout->push_back({firstTask,tasks,i!=0,(i-1)%2*region,i+1!=programs.size(),i%2*region});
         firstTask+=tasks;
     }
@@ -3248,6 +3462,17 @@ h13::Program linkDramChain(Generation gen, const std::vector<Layer> &layers,
     out.kernelRelocations=d.kernelRelocations;
     out.scratchAllocationBytes=2*region;
     out.inputs=programs.front().inputs; out.output=programs.back().output;
+    if (out.task.size()>0x60000)
+        throw std::invalid_argument("the chain's task stream exceeds the 384 KiB loader limit");
+    const std::uint64_t textBytes=std::max<std::uint64_t>(
+        0x8000ull,(std::uint64_t(out.constantOffsetBytes)+0x4000ull+0x3fffull)&~std::uint64_t(0x3fffull));
+    const std::uint64_t kernBytes=(std::uint64_t(out.constants.size())+0x3fffull)&~std::uint64_t(0x3fffull);
+    if (kernBytes>0x10000000ull)
+        throw std::invalid_argument("a DRAM chain's kernel section exceeds the 256 MiB loader limit");
+    std::uint64_t bytes=out.scratchAllocationBytes+kernBytes+textBytes+out.output.allocationBytes;
+    for (const auto &input:out.inputs) bytes+=input.allocationBytes;
+    if (bytes>0x20000000ull)
+        throw std::invalid_argument("the chain's surfaces and kernel section exceed the 512 MiB loader limit");
     out.formulaBuilt=true;
     return out;
 }

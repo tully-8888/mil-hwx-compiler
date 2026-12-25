@@ -4,6 +4,18 @@ One entry per day the compiler changes. Newest first. Releases are tagged on Git
 
 ## Unreleased
 
+- H17: build dense 1x1 and 3x3 stride-1 convolutions with fp16 weights from
+  rules, with or without bias, ReLU and clip. The encoder used to refuse every
+  geometry without a recorded schedule: 149 of 150 common 3x3 shapes and 84 of
+  95 common 1x1 shapes. All of these compile now, and so do any other channel
+  counts and surface within the 2 MiB L2 and the loader's 256 MiB per segment.
+  A layer whose kernel exceeds the 64 KiB per engine group is split into tasks
+  by output channel. `--schedule linked` takes these layers too. The rules
+  follow aurora-silicon/vane 3176eeb. Layers with a recorded schedule
+  keep their bytes, except for two kinds that never finish on an M5 Pro: a
+  biased 512->1024 layer at 14x14 or 28x28 no longer borrows the plain
+  schedule, and the 960x540 schedules, recorded on an M4 Pro, are used for H16G
+  only (docs/ane/h16-h17-conv.md).
 - H17: the MIL program attribute `ANEBinaryPoint = int32(B)`, B from 4 to 31,
   now sets the accumulator's binary point of convolutions with fp16 weights,
   also in linked chains and with a fused `relu` or `clip`. The compiler used to

@@ -3727,7 +3727,7 @@ static BOOL lowerOperation(ANEGraphOperation *operation, NSURL *modelRoot,
                         : ane::h16::classifierRefusal(convGeneration(), plan.shape))
                     : quantizedWeight(plan.weight)
                     ? ane::h16::quantConvRefusal(convGeneration(), plan.shape)
-                    : ane::h16::executableRefusal(plan.shape);
+                    : ane::h16::executableRefusal(convGeneration(), plan.shape);
                 if (!refusal.empty())
                     return reject(diagnostics, [NSString stringWithUTF8String:refusal.c_str()], candidate, convDiagnostic());
                 ConvPostFusion fusion{};
