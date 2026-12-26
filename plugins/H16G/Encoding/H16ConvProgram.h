@@ -47,6 +47,8 @@ struct Layer {
     // Fused activation table (H17 clip / ReLU6): 128 bytes in front of every
     // kernel chunk, enabled by 0x4904 bit 17 in place of the ReLU bit.
     bool lut = false;
+    // The table follows all chunks and runs as an NE task on a scratch edge.
+    bool separateLut = false;
     // H17 linked chains only: the last layer is a two-source PE op of the
     // chain result and the program input (a residual skip) instead of a conv.
     struct PeTail {
@@ -372,7 +374,8 @@ std::array<std::uint8_t,128> clipLutTable(std::uint16_t lo, std::uint16_t hi);
 /// Re-encodes a standalone H17 fp16 conv with clip(lo, hi) fused: the table
 /// goes in front of each kernel chunk of `program`, and `layer` (the
 /// program's layer, also used by linked chains) gains the table and the
-/// larger chunk sizes.
+/// larger chunk sizes. A multi-pass kernel that cannot hold the table
+/// gets one copy after its weights and a second task instead.
 h13::Program fuseClipLut(Generation generation, const h13::Program &program,
                          Layer &layer, std::uint16_t lo, std::uint16_t hi);
 

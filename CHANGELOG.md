@@ -7,6 +7,10 @@ One entry per day the compiler changes. Newest first. Releases are tagged on Git
 - H17: share packed input rows across matrix products in linked graphs.
   A row-wise PE operation can write the packed rows directly when no
   other operation needs the ordinary layout.
+- H17: run clip in a second NE task when the two-pass 1x1 convolution
+  has no room for a fused table. This covers the last two pointwise
+  layers of MobileNetV1 224 with ReLU6.
+
 - H17: emit constant-weight `matmul` with `transpose_y = true` for rows 1, 2,
   8 and 64 with reduction and columns each 256, 512 or 1024. A rule-based
   encoder builds both tasks from the shape: an L2 staging task for x and a

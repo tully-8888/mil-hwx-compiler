@@ -1656,6 +1656,7 @@ ResNet50Program encodeResNet50(
     return result;
 }
 namespace {
+Task clipAfterConv(h13::ElementwiseShape shape, U32 id, bool last, U32 src, U32 dst, U32 table);
 Task peChainTail(Generation gen, const Layer &layer, unsigned taskId, U32 scratchOffset);
 std::vector<Task> poolChainTailTasks(Generation gen, const Layer &layer, unsigned firstTaskId,
                                      U32 scratchOffset);
@@ -1671,20 +1672,24 @@ static unsigned dramChainTaskCount(Generation gen, const std::vector<Layer> &lay
     for (const auto &l:layers)
         n+=l.classifier ? unsigned(classifierSliceWidths(gen,l.shape).size())
          : l.pool.enabled ? unsigned(poolChannelSlices(gen,l.pool.op,l.pool.shape).size())
-         : 1u;
+         : l.separateLut ? 2u : 1u;
     return n;
 }
 Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
                               DramEdgeForm form, U32 scratchRegionBytes) {
     if (gen!=Generation::H16G && gen!=Generation::H17)
         throw std::invalid_argument("unsupported convolution generation");
-    if (layers.size()<2) throw std::invalid_argument("a DRAM chain needs two or more layers");
+    if (layers.empty() || (layers.size()==1 && !layers.front().separateLut))
+        throw std::invalid_argument("a DRAM chain needs two or more tasks");
     // Task IDs go into 8-bit dependency fields (bits 23:16), and each task's
     // kernel-DMA word carries the next ID, so the last task's ID + 1 must fit.
     if (layers.size()>255) throw std::invalid_argument("a DRAM chain has at most 255 tasks");
     const unsigned count=static_cast<unsigned>(layers.size());
     for (unsigned i=0;i<count;++i) {
         const auto &l=layers[i];
+        if (l.separateLut && (gen!=Generation::H17 || form!=DramEdgeForm::DependencyOnly ||
+                              l.lut || l.relu || l.quant.enabled || l.classifier || l.pe.enabled || l.pool.enabled))
+            throw std::invalid_argument("a separate clip table needs an H17 fp16 conv");
         if (l.classifier) {
             if (gen!=Generation::H17 || i+1!=count || form!=DramEdgeForm::DependencyOnly ||
                 i<2 || !layers[i-1].pool.enabled)
@@ -1721,19 +1726,21 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
     Description out;
     out.stream=streamPrologue(gen);
     U32 kernelBase=0;
-    unsigned nextTaskId=0;
-    for (unsigned i=0;i<count;++i) {
+    unsigned nextTaskId=0, edge=0;
+    for (unsigned i=0;i<count;++i,++edge) {
         const auto s=layers[i].shape;
-        const bool first=i==0,last=i+1==count;
+        const bool first=i==0,last=i+1==count && !layers[i].separateLut;
+        const U32 source=((edge+1)%2)*scratchRegionBytes;
+        const U32 result=(edge%2)*scratchRegionBytes;
         // Pooled head: the pool reads the previous result and writes the
         // other region; every classifier slice reads that region (shared
         // endpoint) and writes its channel range of the output surface.
         // Multi-pass PE reductions with C > 384 and sliced classifiers can
         // expand to multiple physical tasks, so track nextTaskId explicitly
-        // while keeping scratch region parity by layer position.
+        // and advance the scratch edge only for a complete result.
         if (layers[i].pool.enabled && !last) {
             auto tasks=poolMiddleTasks(gen,layers[i],nextTaskId,
-                                       ((i-1)%2)*scratchRegionBytes,(i%2)*scratchRegionBytes);
+                                       source,result);
             nextTaskId+=unsigned(tasks.size());
             for (auto &t:tasks) {
                 out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
@@ -1747,7 +1754,7 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
             U32 firstOutput=0;
             for (std::size_t k=0;k<widths.size();++k) {
                 Task t=classifierTask(s.input.channels,widths[k],firstOutput,s.bias,
-                                      nextTaskId++,physical,3,((i-1)%2)*scratchRegionBytes,
+                                      nextTaskId++,physical,3,source,
                                       kernelBase,true);
                 out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
                 out.kernelRelocations.push_back(out.stream.size()+t.kernelRelocation);
@@ -1759,14 +1766,14 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
             continue;
         }
         if (layers[i].pe.enabled) {
-            Task t=peChainTail(gen,layers[i],nextTaskId++,((i-1)%2)*scratchRegionBytes);
+            Task t=peChainTail(gen,layers[i],nextTaskId++,source);
             out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
             out.stream.insert(out.stream.end(),t.bytes.begin(),t.bytes.end());
             out.tasks.push_back(std::move(t));
             continue;
         }
         if (layers[i].pool.enabled) {
-            auto tasks=poolChainTailTasks(gen,layers[i],nextTaskId,((i-1)%2)*scratchRegionBytes);
+            auto tasks=poolChainTailTasks(gen,layers[i],nextTaskId,source);
             nextTaskId+=unsigned(tasks.size());
             for (auto &t:tasks) {
                 out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
@@ -1788,18 +1795,17 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
         // sparse in the chain (same rule as linkMobileNetL2).
         r[0x5500]=(tid+1)<<16 | (last ? 0x2c0 : 0x240) | (r[0x5500] & 0x20);
         for (unsigned k=0;k<16;++k) r[0x5520+4*k]=tid<<16 | 0x21;
-        const U32 region=scratchRegionBytes;
         if (!first) {
             const U32 low=form==DramEdgeForm::Measured ? 0x41 : 0x21;
             r[0x4d00]=(form==DramEdgeForm::None ? 0u : 0x20000000u) | tid<<16 | low;
             if (form==DramEdgeForm::Measured) r[0x4d08]=0x4e;
-            r[0x4d10]=((i-1)%2)*region;
+            r[0x4d10]=source;
             t.sourceSlotFlags=0x21800000;
         }
         r[0x5100]=(r[0x5100]&0xff00ffffu) | tid<<16;
         if (!last) {
             if (form!=DramEdgeForm::None) r[0x5100]=(r[0x5100]&~0xffu) | (h17 ? 0xe1 : 0xf1);
-            r[0x5108]=(i%2)*region;
+            r[0x5108]=result;
             t.resultSlotFlags=0x21800000;
             for (U32 a:{0x5900u,0x5904u,0x5908u,0x5918u,0x5928u,0x592cu}) r.erase(a);
         } else {
@@ -1812,6 +1818,17 @@ Description describeDramChain(Generation gen, const std::vector<Layer> &layers,
         U32 length=0; for (U32 n:layers[i].kernelChunks[0] ? layers[i].kernelChunks : chunks(s,true)) length+=n;
         kernelBase+=length;
         out.tasks.push_back(std::move(t));
+        if (layers[i].separateLut) {
+            const bool final=i+1==count;
+            ++edge;
+            Task clip=clipAfterConv(s.output,nextTaskId++,final,result,
+                                    final ? 0 : source,kernelBase);
+            out.stream.resize((out.stream.size()+15)&~std::size_t(15),0);
+            out.kernelRelocations.push_back(out.stream.size()+clip.kernelRelocation);
+            out.stream.insert(out.stream.end(),clip.bytes.begin(),clip.bytes.end());
+            out.tasks.push_back(std::move(clip));
+            kernelBase+=128;
+        }
     }
     // The loader maps the kernel section only up to 256 MiB.
     if (kernelBase>0x10000000u)
@@ -2462,12 +2479,24 @@ h13::Program fuseClipLut(Generation gen, const h13::Program &p, Layer &layer,
                          std::uint16_t lo, std::uint16_t hi) {
     if (gen!=Generation::H17) throw std::invalid_argument("fused clip is encoded for H17 only");
     if (layer.quant.enabled) throw std::invalid_argument("fused clip needs fp16 conv weights");
-    if (layer.relu || layer.lut) throw std::invalid_argument("conv already has a fused activation");
+    if (layer.relu || layer.lut || layer.separateLut) throw std::invalid_argument("conv already has a fused activation");
     const auto table=clipLutTable(lo,hi);
     auto sizes=layer.kernelChunks[0] ? layer.kernelChunks : chunks(layer.shape,true);
     std::size_t total=0;
     for (U32 n : sizes) total+=n;
     if (total!=p.constants.size()) throw std::logic_error("conv kernel disagrees with its chunk table");
+    // The measured two-pass 1x1 schedules already stream more than
+    // 64 KiB per lane. Keep their kernels intact and clip the fp16 result
+    // in the same program. Do not extend the single-pass kernel limit.
+    const auto *plan=schedule(layer.shape);
+    const bool twoPass=plan && plan->ocg>=0 && layer.shape.output.channels==2*(16u<<plan->ocg);
+    if (twoPass && layer.shape.kernel==1 && sizes.front()+table.size()>0x10000) {
+        std::vector<h13::Program> stages{p};
+        auto &weights=stages.front().constants;
+        weights.insert(weights.end(),table.begin(),table.end());
+        layer.separateLut=true;
+        return linkDramChain(gen,{layer},stages,nullptr);
+    }
     std::vector<std::uint8_t> constants;
     constants.reserve(total+16*table.size());
     std::size_t at=0;
@@ -3212,27 +3241,29 @@ void fuseRelu(h13::Program &p) {
 h13::Program linkDramChain(Generation gen, const std::vector<Layer> &layers,
                            const std::vector<h13::Program> &programs,
                            std::vector<h13::LinkedLayer> *layout) {
-    if (layers.size()!=programs.size() || layers.size()<2)
-        throw std::invalid_argument("a DRAM chain needs one encoded program per layer, two or more");
+    if (layers.size()!=programs.size() || layers.empty() || (layers.size()==1 && !layers.front().separateLut))
+        throw std::invalid_argument("a DRAM chain needs one encoded program per layer and at least two tasks");
     // Intermediates ping-pong between two scratch regions, each sized for the
     // largest intermediate surface.
     std::uint64_t region=0;
-    for (std::size_t i=0;i+1<programs.size();++i)
+    for (std::size_t i=0;i<programs.size();++i) if (i+1<programs.size() || layers[i].separateLut)
         region=std::max<std::uint64_t>(region,programs[i].output.allocationBytes);
     region=(region+0x3fff)&~std::uint64_t(0x3fff);
     if (region>0x80000000ull) throw std::invalid_argument("intermediate surface exceeds the scratch envelope");
     const auto d=describeDramChain(gen,layers,DramEdgeForm::DependencyOnly,U32(region));
     h13::Program out;
     out.task=d.stream;
-    U32 firstTask=0;
+    U32 firstTask=0, edge=0;
     for (std::size_t i=0;i<programs.size();++i) {
         // Each standalone section is packed back to back; the chain's kernel
-        // bases are the running sum of the same chunk tables. A classifier
-        // layer is several tasks; it is last, so the edge parity stays by
-        // layer position.
+        // bases include the table after a multi-pass kernel. Only that
+        // extra task has its own edge; classifier and pool slices share one.
         out.constants.insert(out.constants.end(),programs[i].constants.begin(),programs[i].constants.end());
-        const U32 tasks=(layers[i].classifier || layers[i].pool.enabled) ? programs[i].taskCount : 1u;
-        if (layout) layout->push_back({firstTask,tasks,i!=0,(i-1)%2*region,i+1!=programs.size(),i%2*region});
+        const U32 tasks=layers[i].separateLut ? 2u : programs[i].taskCount;
+        const auto src=(edge+1)%2*region;
+        if (layers[i].separateLut) ++edge;
+        if (layout) layout->push_back({firstTask,tasks,i!=0,src,i+1!=programs.size(),edge%2*region});
+        ++edge;
         firstTask+=tasks;
     }
     if (out.constants.size()!=d.kernelBytes) throw std::logic_error("chain kernel bytes disagree with the descriptors");
@@ -3240,7 +3271,7 @@ h13::Program linkDramChain(Generation gen, const std::vector<Layer> &layers,
     out.firstTaskBytes=out.task.size(); out.taskCount=U32(d.tasks.size());
     out.constantOffsetBytes=(out.task.size()+63)&~std::size_t(63);
     out.kernelRelocations=d.kernelRelocations;
-    out.scratchAllocationBytes=2*region;
+    out.scratchAllocationBytes=layers.size()==1 ? region : 2*region;
     out.inputs=programs.front().inputs; out.output=programs.back().output;
     out.formulaBuilt=true;
     return out;
@@ -4166,11 +4197,12 @@ void addStep(StepChain &chain, StepTask step) {
 }
 // Completes task `id`. `waits` holds the 0x4104 waits for the engines used by
 // the tasks before it (NE bit 5, PE bit 22), so the tasks run in order.
-void packStep(StepChain &chain, U32 id, U32 &waits) {
-    StepTask &step=chain.tasks[id];
+void packStep(StepChain &chain, U32 index, U32 &waits, U32 firstId=0, bool final=true) {
+    StepTask &step=chain.tasks[index];
+    const U32 id=firstId+index;
     Task &t=step.task;
     auto &r=t.registers;
-    const bool last=id+1==chain.tasks.size();
+    const bool last=final && index+1==chain.tasks.size();
     const U32 lanes=stepLanes(step.lanes);
     const bool made=lanes && step.lanes.slot==kStepScratch;  // kernels of an earlier task
     t.header={id,0,(id ? 0u : 0x68u) | (last ? 0x04000000u : 0u),0,
@@ -4210,7 +4242,7 @@ void packStep(StepChain &chain, U32 id, U32 &waits) {
     if (lanes) {
         // The kernels of an earlier task stay live until their last reader.
         bool keep=false;
-        for (std::size_t i=id+1; i<chain.tasks.size(); ++i) {
+        for (std::size_t i=index+1; i<chain.tasks.size(); ++i) {
             const auto &later=chain.tasks[i].lanes;
             keep|=made && later.shape.channels && later.slot==kStepScratch &&
                 later.writer==step.lanes.writer;
@@ -4424,6 +4456,16 @@ void tableStep(StepChain &chain, U32 table, double shift, double scale, const St
     r[0x4910]=halfBits(scale);
     step.x=x; step.out=out; step.ne=cores.log+1; step.table=int(table);
     addStep(chain,std::move(step));
+}
+// Both the convolution and the table use the NE. Wait for the previous
+// task to write its scratch surface before reading it through the tile DMA.
+Task clipAfterConv(StepShape shape, U32 id, bool last, U32 src, U32 dst, U32 table) {
+    StepChain chain;
+    chain.kernels=kStepInput+2;
+    U32 waits=1u<<5;
+    tableStep(chain,table,0,1,{shape,kStepScratch,src},{shape,last ? kStepInput+1 : kStepScratch,dst});
+    packStep(chain,0,waits,id,last);
+    return std::move(chain.tasks.front().task);
 }
 // The strip of an NE task over W columns, 128 or 64 wide, and the steps down to
 // the parts that cover W: shifts of 128.

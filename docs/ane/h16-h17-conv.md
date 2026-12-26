@@ -206,6 +206,17 @@ tasks through DRAM scratch. Measured fields (round-2 DRAM chain):
   intermediate allocation; the program descriptor is the scratch-backed
   `0x8c0` form.
 
+On H17 a fused clip normally puts a 128-byte activation table in front of
+each kernel chunk. The two-pass 1x1 schedules at 7x7 (512 or 1024 inputs,
+1024 outputs) have no room for it. They keep the convolution unchanged and
+write the fp16 result to scratch. A second NE task reads it and applies one
+copy of the table stored after the weights. This works for a single layer
+and within a linked chain. Each separate clip advances the scratch buffer
+once more, whereas all slices of a pool share the same source and result.
+The Keras MobileNetV1 224 graph through its logits takes 35 tasks in one
+program (27 convolutions, two separate ReLU6 tasks, three pool slices and
+three classifier slices).
+
 On the J700 the round-2 consumer form (low byte `0x41`, `0x4d08 = 0x4e`) and
 this DependencyMode-only form gave identical, deterministic results; without
 the dependency fields the chain races. L2-resident chains remain descriptor

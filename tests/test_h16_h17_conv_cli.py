@@ -266,6 +266,25 @@ def h17_pe_reduce_slices(root):
         assert int(tasks[tid]['blocks']['0x04100']['words']['0x04104'], 16) == 0x400142
 
 
+    # The clip table does not fit in the wide 1x1 kernels. Its own NE
+    # task flips the scratch region the pool reads, including every slice.
+    clip = ('    fp16 lo = const()[name = string("lo"), val = fp16(0.0)];\n'
+            '    fp16 hi = const()[name = string("hi"), val = fp16(6.0)];\n'
+            '    tensor<fp16, [1, 1024, 7, 7]> r = clip(alpha = lo, beta = hi, x = c1)[name = string("r")];\n')
+    mil = mil.replace('x = c1)', 'x = r)').replace('    bool kd', clip + '    bool kd')
+    result, linked = compile_case(root, 'clipped-pooled-cls', mil, ('--schedule', 'linked'))
+    assert result.returncode == 0, result.stderr
+    program = json.loads((linked / 'manifest.json').read_text())['programs'][0]
+    assert [l['taskDescriptors'] for l in program['layers']] == [2, 3, 3]
+    data = (linked / 'program-0.hwx').read_bytes()
+    tasks = parse_hwx(data, ISA)['task_descriptors']
+    regs = [{int(a, 16): int(v, 16) for b in t['blocks'].values() for a, v in b['words'].items()} for t in tasks]
+    assert len(regs) == 8 and regs[0][0x5108] == regs[1][0x4d10] == 0
+    assert regs[1][0x5614] == 128 and regs[1][0x5618] == 2 * 513 * 1024
+    assert regs[1][0x5108] == program['scratchBytes'] // 2 == regs[2][0x4d10]
+    assert all(t[0x4d10] == 0 for t in regs[5:])
+
+
 # The first 16 task-stream bytes: the H16 prologue (u32 1, twelve zero bytes)
 # on H16G, sixteen zero bytes on H17.
 PROLOGUE = (b'\x01' if TARGET == 'H16G' else b'\x00') + bytes(15)
