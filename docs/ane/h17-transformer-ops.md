@@ -61,9 +61,13 @@ to its input.
 - A right operand that more than one task of a `matmul` reads is copied to the
   L2 first, in slices of columns if it is too large.
 - The rows of x are the run-time kernels of the 16 NE cores. A core takes 8 rows
-  whose values alternate, so a PE task writes x once more in that order. Rows
-  above 4096 values pack by 4, above 8192 by 2 and above 16384 not at all: the
-  kernel of a core ends at 64 KiB.
+  whose values alternate. Projections of the same value with the same head
+  grouping and pack width share one interleaved copy. The PE can write this
+  order directly when the pack is its only reader and covers all rows. For
+  example, the scale by gamma in a SwiGLU block can supply both projections.
+  A partial pack leaves the original rows available for the tail. Rows above
+  4096 values pack by 4, above 8192 by 2 and above 16384 stay in order because
+  the kernel of a core ends at 64 KiB.
 - The other values between ops hold fp16 in DRAM scratch (BAR 3), which later
   values use again. The left operand of a `matmul` is always in DRAM, where the
   kernel DMA reads it.

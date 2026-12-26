@@ -255,6 +255,25 @@ def main():
         tasks, _ = compiled(root, 'feed-forward', function(block, x=(1, 1, 20, 8)), ('--schedule', 'linked'))
         assert sum(0x5510 in t for t in tasks) == 6 and [t['slot'].get(0x5108) for t in tasks].count(7) == 1
         assert tasks[-1]['slot'][0x5108] == 7 and tasks[-1][0x4500] == 0x80000
+        # Gate and up share the normalized rows. For full packs the PE
+        # writes gamma's product straight into kernel order. For 69 rows the
+        # last five still need the ordinary result of the normalization.
+        for rows in (64, 69):
+            mil = block.replace(', 20,', f', {rows},')
+            tasks, _ = compiled(root, f'packed-ffn-{rows}', function(mil, x=(1, 1, rows, 8)),
+                                ('--schedule', 'linked'))
+            packs = [t for t in tasks if t.get(0x5138, 0) >> 24 == 8]
+            assert len(packs) == 2 and all(t[0x1c] == 64 for t in packs)
+            assert all(t.get(0x4500, 0) == (MUL if rows == 64 else 0) for t in packs)
+            kernels = [t[0x5510] for t in tasks if 0x5510 in t and t[0x40] == 3]
+            assert kernels == [packs[0][0x5108], packs[0][0x5108], packs[1][0x5108]]
+        # 27 pack tasks, two loads and 216 products, then an add. Packing
+        # the same input twice would exceed the 255-task limit.
+        shape = (13824, 32)
+        pair = flags + step(shape, times('x', 'a'), 'u') + step(shape, times('x', 'b'), 'v')
+        tasks, _ = compiled(root, 'shared-pack-limit', function(pair + step(shape, 'add(x = u, y = v)'),
+                             x=shape, a=(32, 32), b=(32, 32)), ('--schedule', 'linked'))
+        assert len(tasks) == 246
         # Three inputs: a * b + c.
         tasks, _ = compiled(root, 'three', function(
             step((1, 1, 64, 512), 'mul(x = a, y = b)', 'p') + step((1, 1, 64, 512), 'add(x = p, y = c)'),

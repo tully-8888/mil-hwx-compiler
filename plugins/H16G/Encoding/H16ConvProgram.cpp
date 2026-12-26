@@ -6,6 +6,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <tuple>
 
 namespace ane::h16 {
 namespace {
@@ -4934,6 +4935,10 @@ std::string lowerSteps(StepGraph &g, U32 kernels, bool packs, const std::vector<
         addValue(g,inputs[i],{inputs[i],kStepInput+U32(i)});
     }
     std::vector<int> made(operations.size(),-1);
+    // A projection can share the packed rows of an earlier one. The input
+    // fixes the width and total rows, but a broadcast right operand flattens
+    // the heads, so their grouping and the interleave must match too.
+    std::map<std::tuple<int,U32,U32>,int> packed;
     for (const std::size_t at : stepOrder(inputs.size(),operations)) {
         const auto &o=operations[at];
         const auto value=[&](int v) {
@@ -5002,8 +5007,12 @@ std::string lowerSteps(StepGraph &g, U32 kernels, bool packs, const std::vector<
             while (pack>1 && (stepRow(s.width*pack)>0x10000 ||
                               align64(b.height*stripRow(b.width,1))+0x2000*pack>kStepL2)) pack/=2;
             if (pack>1) {
-                product.x=addNode(g,{Node::Pack,x},{b.channels,U32(rows-rows%pack),s.width});
-                g.values[product.x].home.pack=pack;
+                auto [it,fresh]=packed.try_emplace({x,b.channels,pack});
+                if (fresh) {
+                    it->second=addNode(g,{Node::Pack,x},{b.channels,U32(rows-rows%pack),s.width});
+                    g.values[it->second].home.pack=pack;
+                }
+                product.x=it->second;
                 if (rows%pack) product.rest=x;
             }
             int y=o.y<0 ? addConstant(g,kernels,b,b.width,o.constant,o.transposeY) : value(o.y);
@@ -5024,8 +5033,31 @@ std::string lowerSteps(StepGraph &g, U32 kernels, bool packs, const std::vector<
     }
     return {};
 }
+// A PE task on chunks sees the rows as channels, just as a pack does.
+// Write its result interleaved directly when only the pack reads it. A
+// partial pack needs the plain result too, for the trailing single rows.
+void foldPacks(StepGraph &g) {
+    using Kind=StepNode::Kind;
+    std::size_t next=0;
+    for (std::size_t i=0; i<g.nodes.size(); ++i) {
+        const auto n=g.nodes[i];
+        if (n.kind==Kind::Pack && next && g.values[n.x].last==int(i) &&
+            g.nodes[next-1].kind==Kind::Pe && g.nodes[next-1].out==n.x &&
+            rowWise(g,g.nodes[next-1]) && rowWise(g,n)) {
+            g.nodes[next-1].out=n.out;
+        } else g.nodes[next++]=n;
+    }
+    if (next==g.nodes.size()) return;
+    g.nodes.resize(next);
+    for (std::size_t i=0; i<next; ++i) {
+        const auto &n=g.nodes[i];
+        g.values[n.out].maker=int(i);
+        for (int v : {n.x,n.y,n.rest,n.out}) if (v>=0) g.values[v].last=int(i);
+    }
+}
 // Runs of nodes: chunks of rows whose results stay in the L2, or whole tensors.
 std::vector<StepRun> stepRuns(StepGraph &g, bool chunks) {
+    if (chunks) foldPacks(g);
     std::vector<StepRun> runs;
     for (std::size_t first=0; first<g.nodes.size();) {
         const std::size_t end=chunks ? rowRun(g,first) : first;
@@ -5038,7 +5070,8 @@ std::vector<StepRun> stepRuns(StepGraph &g, bool chunks) {
             packs|=v.home.pack>1;
             wide=std::max(wide,v.shape.width);
             v.held=i+1<g.nodes.size() && v.last<int(end);
-            parts|=v.held || !wholeFits(g,g.nodes[i]);
+            parts|=v.held || (v.home.pack>1 && g.nodes[i].kind==StepNode::Kind::Pe) ||
+                   !wholeFits(g,g.nodes[i]);
         }
         if (parts) {
             // The largest chunk that fits, within 8 MiB like a tile, then chunks of one
@@ -5057,6 +5090,9 @@ std::vector<StepRun> stepRuns(StepGraph &g, bool chunks) {
         }
         if (!run.rows) {
             for (std::size_t i=run.first; i<run.end; ++i) {
+                // Whole tensors use an explicit pack. Retry without folding.
+                if (g.nodes[i].kind==StepNode::Kind::Pe && g.values[g.nodes[i].out].home.pack>1)
+                    return {};
                 g.values[g.nodes[i].out].held=false;
                 runs.push_back({i,i+1});
             }
@@ -5127,6 +5163,7 @@ std::string buildSteps(Generation gen, bool packs, const std::vector<StepShape> 
     for (const bool load : {true,false}) for (const bool chunks : {true,false}) {
         StepGraph g=lowered;
         const auto runs=stepRuns(g,chunks);
+        if (runs.empty()) continue;
         const U64 scratch=placeScratch(g,runs,output);
         // Whole tensors need a row of every channel in the L2.
         U64 count=0;
